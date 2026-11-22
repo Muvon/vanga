@@ -1205,6 +1205,7 @@ mod tests {
 		let xgb_config = XGBoostConfig {
 			enabled: true,
 			pool_data: Vec::new(),
+			fit_recency: false,
 			feature_dim: 256, // Custom value different from default
 			n_estimators: 100,
 			max_depth: 6,

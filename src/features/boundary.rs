@@ -136,7 +136,7 @@ pub fn add_boundary_features(mut df: DataFrame, inputs: &BoundaryInputs) -> Resu
 		let names = labels.column_names(horizon);
 		if names.is_empty() {
 			return Err(VangaError::ConfigError(format!(
-				"features.context.boundaries is on, but horizon {horizon} has no calibrated price-level, \
+				"features.context.enabled is on, but horizon {horizon} has no calibrated price-level, \
 				 stop-level or direction label"
 			)));
 		}

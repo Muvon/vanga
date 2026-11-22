@@ -55,7 +55,7 @@ fn config_merge_loads_top_level_horizons() {
 }
 
 #[test]
-fn xgboost_pool_data_defaults_to_empty_when_absent() {
+fn xgboost_pool_data_and_fit_recency_default_when_absent() {
 	let config: toml::Value = toml::from_str(
 		r#"
 [model.xgboost]
@@ -73,4 +73,5 @@ importance_method = "permutation"
 	let xgboost: XGBoostConfig = config["model"]["xgboost"].clone().try_into().unwrap();
 
 	assert!(xgboost.pool_data.is_empty());
+	assert!(!xgboost.fit_recency);
 }

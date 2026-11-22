@@ -2,7 +2,7 @@
 // Trains separate LSTM models for each target to overcome rust-lstm single-target limitation
 
 use crate::config::ModelConfig;
-use crate::model::lstm::ForestPool;
+use crate::model::lstm::ForestInputs;
 use crate::model::lstm_simple::LSTMModel;
 use crate::targets::{calibration::CalibratedParameters, TargetType};
 use crate::utils::error::{Result, VangaError};
@@ -10,8 +10,8 @@ use ndarray::{Array2, Array3, Axis};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Type alias for XGBoost training data: (train_sequences, train_targets, val_sequences, val_targets)
-type XGBoostTrainingData = (Array3<f64>, Array2<f64>, Array3<f64>, Array2<f64>);
+/// Per-head forest training rows, validation rows and their timestamp-bearing inputs.
+type XGBoostTrainingData = (Array3<f64>, Array2<f64>, Array3<f64>, Array2<f64>, Option<ForestInputs>);
 
 /// Defines the context for a training session.
 pub enum TrainingContext<'a> {
@@ -21,7 +21,7 @@ pub enum TrainingContext<'a> {
 		targets: &'a Array2<f64>,
 		val_sequences: Option<&'a Array3<f64>>,
 		val_targets: Option<&'a Array2<f64>>,
-		forest_pool: Option<&'a ForestPool>,
+		forest_inputs: Option<&'a ForestInputs>,
 	},
 	/// Continues training from a previous state.
 	/// CRITICAL: new_sequences is CUMULATIVE (Window1: 2880, Window2: 3744, etc.) - NOT just new data
@@ -31,7 +31,7 @@ pub enum TrainingContext<'a> {
 		/// CRITICAL: Validation data prevents overfitting in continuation training
 		val_sequences: Option<&'a Array3<f64>>,
 		val_targets: Option<&'a Array2<f64>>,
-		forest_pool: Option<&'a ForestPool>,
+		forest_inputs: Option<&'a ForestInputs>,
 	},
 }
 /// Multi-target LSTM model that trains separate models for each target
@@ -321,9 +321,9 @@ impl MultiTargetLSTMModel {
 				targets,
 				val_sequences,
 				val_targets,
-				forest_pool,
+				forest_inputs,
 			} => {
-				self.train_internal(sequences, targets, val_sequences, val_targets, config, forest_pool)
+				self.train_internal(sequences, targets, val_sequences, val_targets, config, forest_inputs)
 					.await
 			}
 			TrainingContext::Continue {
@@ -331,10 +331,17 @@ impl MultiTargetLSTMModel {
 				new_targets,
 				val_sequences,
 				val_targets,
-				forest_pool,
+				forest_inputs,
 			} => {
-				self.continue_training(new_sequences, new_targets, val_sequences, val_targets, config, forest_pool)
-					.await
+				self.continue_training(
+					new_sequences,
+					new_targets,
+					val_sequences,
+					val_targets,
+					config,
+					forest_inputs,
+				)
+				.await
 			}
 		}
 	}
@@ -349,11 +356,11 @@ impl MultiTargetLSTMModel {
 		val_sequences: Option<&Array3<f64>>, // CRITICAL: Prevents overfitting
 		val_targets: Option<&Array2<f64>>,   // CRITICAL: Prevents overfitting
 		config: &crate::config::TrainingConfig,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
-		if forest_pool.is_some() && self.models.len() != 1 {
+		if forest_inputs.is_some() && self.models.len() != 1 {
 			return Err(VangaError::ModelError(format!(
-				"A forest pool belongs to one head, but this wrapper contains {} models",
+				"Forest inputs belong to one head, but this wrapper contains {} models",
 				self.models.len()
 			)));
 		}
@@ -412,7 +419,7 @@ impl MultiTargetLSTMModel {
 					config,
 					val_sequences,              // CRITICAL: Validation prevents overfitting
 					single_val_target.as_ref(), // CRITICAL: Validation prevents overfitting
-					forest_pool,
+					forest_inputs,
 				)
 				.await?;
 
@@ -432,11 +439,11 @@ impl MultiTargetLSTMModel {
 		val_sequences: Option<&Array3<f64>>,
 		val_targets: Option<&Array2<f64>>,
 		config: &crate::config::TrainingConfig,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
-		if forest_pool.is_some() && self.models.len() != 1 {
+		if forest_inputs.is_some() && self.models.len() != 1 {
 			return Err(VangaError::ModelError(format!(
-				"A forest pool belongs to one head, but this wrapper contains {} models",
+				"Forest inputs belong to one head, but this wrapper contains {} models",
 				self.models.len()
 			)));
 		}
@@ -538,7 +545,7 @@ impl MultiTargetLSTMModel {
 					config,
 					target_val_sequences.as_ref(),
 					target_val_targets.as_ref(),
-					forest_pool,
+					forest_inputs,
 				)
 				.await
 			{
@@ -934,7 +941,7 @@ impl MultiTargetLSTMModel {
 		}
 
 		// Train XGBoost for each individual LSTM model with its own data
-		for (i, (model, (sequences, targets, val_sequences, val_targets))) in
+		for (i, (model, (sequences, targets, val_sequences, val_targets, forest_inputs))) in
 			self.models.iter_mut().zip(target_data.iter()).enumerate()
 		{
 			let target_name = &self.target_names[i];
@@ -962,8 +969,16 @@ impl MultiTargetLSTMModel {
 
 			// Use the existing XGBoost training method from LSTMModel with validation data
 			model
-				.train_xgboost_phase(sequences, targets, config, Some(val_sequences), Some(val_targets), None)
+				.train_xgboost_phase(
+					sequences,
+					targets,
+					config,
+					Some(val_sequences),
+					Some(val_targets),
+					forest_inputs.as_ref(),
+				)
 				.await?;
+			model.calibrate_after_training(Some(val_sequences), Some(val_targets))?;
 
 			log::info!(
 				"✅ XGBoost training completed for target {}/{}: {}",

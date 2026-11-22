@@ -327,6 +327,11 @@ pub struct XGBoostConfig {
 	#[serde(default)]
 	pub pool_data: Vec<std::path::PathBuf>,
 
+	/// Thin the forest's training rows by age, choosing the half-life per model on that model's validation
+	/// rows. Equal weights remain when no half-life scores better. The LSTM is unchanged.
+	#[serde(default)]
+	pub fit_recency: bool,
+
 	/// LSTM feature extraction dimension (k in paper, typically 64)
 	pub feature_dim: usize,
 
@@ -747,8 +752,9 @@ impl ModelConfig {
 impl Default for XGBoostConfig {
 	fn default() -> Self {
 		Self {
-			enabled: false,                                 // Disabled by default like attention
+			enabled: false, // Disabled by default like attention
 			pool_data: Vec::new(),
+			fit_recency: false,
 			feature_dim: 64,                                // k=64 as per paper
 			n_estimators: 100,                              // Number of trees in Random Forest
 			max_depth: 6,                                   // Good balance for crypto complexity

@@ -2,6 +2,17 @@ use super::{DataPreprocessor, ReplacementStrategy};
 use crate::config::training::OutlierMethod;
 use polars::prelude::*;
 
+fn boundary_direction_parameters() -> crate::targets::calibration::DirectionParams {
+	crate::targets::calibration::DirectionParams {
+		sensitivity: 0.4,
+		extreme_multiplier: 2.5,
+		min_base_threshold: 0.002,
+		min_extreme_threshold: 0.006,
+		base_multiplier: 2.5,
+		..Default::default()
+	}
+}
+
 #[test]
 fn all_outlier_statistics_and_replacements_are_causal() {
 	let preprocessor = DataPreprocessor::new();
@@ -92,7 +103,9 @@ async fn context_columns_are_added_only_when_enabled() {
 		frame
 			.get_column_names()
 			.iter()
-			.filter(|name| crate::features::context::is_context_column(name))
+			.filter(|name| {
+				crate::features::context::is_context_column(name) && !name.as_str().starts_with("ctx_bound_")
+			})
 			.count()
 	};
 	let without = DataPreprocessor::new()
@@ -101,12 +114,32 @@ async fn context_columns_are_added_only_when_enabled() {
 		.unwrap();
 	assert_eq!(count_context(&without), 0);
 	features.context.enabled = true;
+	let error = DataPreprocessor::new()
+		.process_features_only(frame.clone(), &data_config, Some(&features), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(&error, crate::utils::error::VangaError::ConfigError(_)));
+	assert_eq!(
+		error.to_string(),
+		"Configuration error: features.context.enabled needs the calibrated label parameters of the model"
+	);
+
+	let horizon = "4h".to_string();
+	let mut calibrated = crate::targets::calibration::CalibratedParameters::default();
+	calibrated
+		.direction
+		.insert(horizon.clone(), boundary_direction_parameters());
+	let inputs = crate::features::boundary::BoundaryInputs {
+		calibrated: &calibrated,
+		sequence_length: 12,
+		horizons: std::slice::from_ref(&horizon),
+	};
 	let with = DataPreprocessor::new()
-		.process_features_only(frame, &data_config, Some(&features), None)
+		.process_features_only(frame, &data_config, Some(&features), Some(&inputs))
 		.await
 		.unwrap();
 	assert_eq!(count_context(&with), 11);
-	assert_eq!(with.width(), without.width() + 11);
+	assert_eq!(with.width(), without.width() + 15);
 	for name in with.get_column_names() {
 		if let Ok(values) = with.column(name).unwrap().f64() {
 			assert!(
@@ -135,7 +168,8 @@ async fn boundary_columns_need_calibrated_parameters_and_leave_no_gap() {
 	let data_config = crate::config::training::DataConfig::default();
 	let mut features = crate::config::FeatureConfig::default();
 	features.technical_indicators.enabled = false;
-	features.context.boundaries = true;
+	features.stats_window_bars = 27;
+	features.context.enabled = true;
 	let without_parameters = DataPreprocessor::new()
 		.process_features_only(frame.clone(), &data_config, Some(&features), None)
 		.await;
@@ -143,17 +177,9 @@ async fn boundary_columns_need_calibrated_parameters_and_leave_no_gap() {
 
 	let horizon = "4h".to_string();
 	let mut calibrated = crate::targets::calibration::CalibratedParameters::default();
-	calibrated.direction.insert(
-		horizon.clone(),
-		crate::targets::calibration::DirectionParams {
-			sensitivity: 0.4,
-			extreme_multiplier: 2.5,
-			min_base_threshold: 0.002,
-			min_extreme_threshold: 0.006,
-			base_multiplier: 2.5,
-			..Default::default()
-		},
-	);
+	calibrated
+		.direction
+		.insert(horizon.clone(), boundary_direction_parameters());
 	let sequence_length = 12;
 	let inputs = crate::features::boundary::BoundaryInputs {
 		calibrated: &calibrated,

@@ -77,7 +77,7 @@ mod context_skip_test;
 // Re-export main types for backward compatibility
 
 pub use config::{LSTMConfig, LSTMModel, ModelState, OptimizerWrapper, TargetFormat, TrainingConfig};
-pub use forest_pool::ForestPool;
+pub use forest_pool::{ForestInputs, ForestPool};
 
 // Re-export core functionality including test helpers
 #[cfg(test)]
@@ -168,7 +168,9 @@ mod tests {
 		};
 
 		// Test that early stopping training completes without errors
-		let result = model.train(&sequences, &targets, &training_config, None, None, None).await;
+		let result = model
+			.train(&sequences, &targets, &training_config, None, None, None)
+			.await;
 
 		if let Err(ref e) = result {
 			println!("Training error: {:?}", e);
@@ -248,7 +250,9 @@ mod tests {
 		};
 
 		// Test that fixed epochs training completes without errors
-		let result = model.train(&sequences, &targets, &training_config, None, None, None).await;
+		let result = model
+			.train(&sequences, &targets, &training_config, None, None, None)
+			.await;
 
 		assert!(result.is_ok(), "Fixed epochs training should complete successfully");
 		assert!(
@@ -434,7 +438,9 @@ mod tests {
 		};
 
 		// Test multi-layer training
-		let result = model.train(&sequences, &targets, &training_config, None, None, None).await;
+		let result = model
+			.train(&sequences, &targets, &training_config, None, None, None)
+			.await;
 
 		assert!(result.is_ok(), "Multi-layer LSTM training should complete successfully");
 		assert!(model.trained, "Multi-layer model should be marked as trained");

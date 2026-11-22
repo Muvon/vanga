@@ -35,6 +35,7 @@ async fn test_hybrid_model_persistence_and_inference() -> Result<()> {
 	let xgb_config = XGBoostConfig {
 		enabled: true,
 		pool_data: Vec::new(),
+		fit_recency: false,
 		feature_dim: 8,   // Matches LSTM final hidden size
 		n_estimators: 10, // Small for testing
 		max_depth: 3,

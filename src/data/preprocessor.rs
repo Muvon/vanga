@@ -90,11 +90,9 @@ impl DataPreprocessor {
 			if features_config.context.enabled {
 				df = crate::features::context::add_context_features(df, features_config.stats_window_bars)?;
 				log::info!("✅ Context features added: {} columns", df.width());
-			}
-			if features_config.context.boundaries {
 				let boundary_inputs = boundary_inputs.ok_or_else(|| {
 					VangaError::ConfigError(
-						"features.context.boundaries needs the calibrated label parameters of the model".to_string(),
+						"features.context.enabled needs the calibrated label parameters of the model".to_string(),
 					)
 				})?;
 				df = crate::features::boundary::add_boundary_features(df, boundary_inputs)?;

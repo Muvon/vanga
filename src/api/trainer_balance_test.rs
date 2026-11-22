@@ -127,7 +127,7 @@ fn forest_pool_time_cut_keeps_only_rows_before_purged_validation_anchor() {
 	// Anchors are rows 0, 1, 2 at 100, 200, 250; with a purge of 100 only the first two end before 350
 	let kept = pool_rows_before_validation(&[(0, 1), (1, 2), (2, 3)], &[100, 200, 250], 350, 100).unwrap();
 
-	assert_eq!(kept, vec![0, 1]);
+	assert_eq!(kept, vec![(0, 100), (1, 200)]);
 }
 
 #[test]

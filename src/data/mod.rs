@@ -427,7 +427,10 @@ impl DataPipeline {
 		let row_timestamps = (0..total_samples)
 			.map(|row| {
 				let timestamp = timestamp_column.get(row).map_err(|error| {
-					VangaError::DataError(format!("Failed to extract processed timestamp at row {}: {}", row, error))
+					VangaError::DataError(format!(
+						"Failed to extract processed timestamp at row {}: {}",
+						row, error
+					))
 				})?;
 				sequence::parse_timestamp_seconds(timestamp)
 			})

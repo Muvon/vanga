@@ -258,7 +258,8 @@ fn only_calibrated_labels_get_columns() {
 	assert_eq!(context_names(&df).len(), 4);
 	// Nothing to add is a configuration mistake, not an empty result.
 	calibrated.direction.clear();
-	assert!(boundary_columns(&bars(1.0), &calibrated).is_err());
+	let error = boundary_columns(&bars(1.0), &calibrated).unwrap_err();
+	assert!(error.to_string().contains("features.context.enabled is on"));
 }
 
 #[test]
