@@ -1266,6 +1266,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forust-ml"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36e2b0aa48a6ad52ae5ed92f6f41b46bb9b8e80922fb6c23067bab7022f1b114"
+dependencies = [
+ "log",
+ "rand 0.8.5",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "fs4"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5130,6 +5144,7 @@ dependencies = [
  "csv",
  "csv-async",
  "env_logger",
+ "forust-ml",
  "futures",
  "lazy_static",
  "linemux",

@@ -21,6 +21,7 @@ pub mod price_levels;
 pub mod sentiment;
 pub mod sequence_reconstruction;
 pub mod stop_levels;
+pub mod trade;
 pub mod volatility;
 pub mod volume;
 
@@ -33,6 +34,8 @@ mod price_level_test;
 
 #[cfg(test)]
 mod stop_level_test;
+#[cfg(test)]
+mod trade_test;
 
 #[cfg(test)]
 mod direction_test;
@@ -56,7 +59,7 @@ pub type TargetResult = (HashMap<String, Vec<i32>>, HashMap<String, Vec<f64>>);
 // Re-export configurations and calibrated parameters
 // Re-export configurations and calibrated parameters
 pub use calibration::{
-	DirectionParams, PriceLevelParams, SentimentParams, StopLevelParams, VolatilityParams, VolumeParams,
+	DirectionParams, PriceLevelParams, SentimentParams, StopLevelParams, TradeParams, VolatilityParams, VolumeParams,
 };
 use direction::generate_direction_targets_with_calibrated_params;
 pub use price_levels::{
@@ -72,6 +75,7 @@ pub use stop_levels::{
 	generate_stop_level_targets_with_calibrated_params, reconstruct_stop_levels, AdverseBoundaries, StopLevelConfig,
 	StopLevelReconstruction,
 };
+pub use trade::{classify_trade, generate_trade_targets, trade_anchor_stop_distance};
 use volatility::generate_volatility_targets_with_calibrated_params;
 pub use volume::{generate_volume_targets_with_calibrated_params, get_volume_class_names, VolumeConfig};
 
@@ -84,6 +88,7 @@ pub struct MultiTargetConfig {
 	pub stats_window_bars: usize,
 	pub price_level: TargetTypeConfig,
 	pub stop_level: TargetTypeConfig,
+	pub trade: TargetTypeConfig,
 	pub direction: TargetTypeConfig,
 	pub volatility: TargetTypeConfig,
 	pub sentiment: TargetTypeConfig,
@@ -103,6 +108,7 @@ impl Default for MultiTargetConfig {
 			stats_window_bars: crate::config::features::default_stats_window_bars(),
 			price_level: TargetTypeConfig { enabled: true },
 			stop_level: TargetTypeConfig { enabled: true },
+			trade: TargetTypeConfig { enabled: false },
 			direction: TargetTypeConfig { enabled: true },
 			volatility: TargetTypeConfig { enabled: true },
 			sentiment: TargetTypeConfig { enabled: true },
@@ -123,6 +129,9 @@ impl MultiTargetConfig {
 			},
 			stop_level: TargetTypeConfig {
 				enabled: training_config.targets.stop_level,
+			},
+			trade: TargetTypeConfig {
+				enabled: training_config.targets.trade,
 			},
 			direction: TargetTypeConfig {
 				enabled: training_config.targets.direction,
@@ -145,12 +154,14 @@ impl MultiTargetConfig {
 pub struct PreparedTargets {
 	pub price_levels: HashMap<String, Vec<i32>>,
 	pub stop_levels: HashMap<String, Vec<i32>>,
+	pub trade: HashMap<String, Vec<i32>>,
 	pub direction: HashMap<String, Vec<i32>>,
 	pub volatility: HashMap<String, Vec<i32>>,
 	pub sentiment: HashMap<String, Vec<i32>>,
 	pub volume: HashMap<String, Vec<i32>>,
 	pub price_levels_strength: HashMap<String, Vec<f64>>,
 	pub stop_levels_strength: HashMap<String, Vec<f64>>,
+	pub trade_strength: HashMap<String, Vec<f64>>,
 	pub direction_strength: HashMap<String, Vec<f64>>,
 	pub volatility_strength: HashMap<String, Vec<f64>>,
 	pub sentiment_strength: HashMap<String, Vec<f64>>,
@@ -166,12 +177,14 @@ impl PreparedTargets {
 		Self {
 			price_levels: HashMap::new(),
 			stop_levels: HashMap::new(),
+			trade: HashMap::new(),
 			direction: HashMap::new(),
 			volatility: HashMap::new(),
 			sentiment: HashMap::new(),
 			volume: HashMap::new(),
 			price_levels_strength: HashMap::new(),
 			stop_levels_strength: HashMap::new(),
+			trade_strength: HashMap::new(),
 			direction_strength: HashMap::new(),
 			volatility_strength: HashMap::new(),
 			sentiment_strength: HashMap::new(),
@@ -187,6 +200,7 @@ impl PreparedTargets {
 		match target_type {
 			TargetType::PriceLevel => self.price_levels.get(horizon),
 			TargetType::StopLevel => self.stop_levels.get(horizon),
+			TargetType::Trade => self.trade.get(horizon),
 			TargetType::Direction => self.direction.get(horizon),
 			TargetType::Volatility => self.volatility.get(horizon),
 			TargetType::Sentiment => self.sentiment.get(horizon),
@@ -199,6 +213,7 @@ impl PreparedTargets {
 		match target_type {
 			TargetType::PriceLevel => self.price_levels_strength.get(horizon),
 			TargetType::StopLevel => self.stop_levels_strength.get(horizon),
+			TargetType::Trade => self.trade_strength.get(horizon),
 			TargetType::Direction => self.direction_strength.get(horizon),
 			TargetType::Volatility => self.volatility_strength.get(horizon),
 			TargetType::Sentiment => self.sentiment_strength.get(horizon),
@@ -225,6 +240,7 @@ impl PreparedTargets {
 
 		horizons.extend(self.price_levels.keys().cloned());
 		horizons.extend(self.stop_levels.keys().cloned());
+		horizons.extend(self.trade.keys().cloned());
 		horizons.extend(self.direction.keys().cloned());
 		horizons.extend(self.volatility.keys().cloned());
 		horizons.extend(self.sentiment.keys().cloned());
@@ -243,6 +259,7 @@ impl PreparedTargets {
 			let target_lengths = [
 				("price_level", self.price_levels.get(horizon).map(Vec::len)),
 				("stop_level", self.stop_levels.get(horizon).map(Vec::len)),
+				("trade", self.trade.get(horizon).map(Vec::len)),
 				("direction", self.direction.get(horizon).map(Vec::len)),
 				("volatility", self.volatility.get(horizon).map(Vec::len)),
 				("sentiment", self.sentiment.get(horizon).map(Vec::len)),
@@ -283,6 +300,11 @@ impl PreparedTargets {
 			result.stop_levels.insert(horizon.clone(), selected);
 		}
 
+		for (horizon, targets) in &self.trade {
+			let selected: Vec<i32> = indices.iter().map(|&i| targets[i]).collect();
+			result.trade.insert(horizon.clone(), selected);
+		}
+
 		for (horizon, targets) in &self.direction {
 			let selected: Vec<i32> = indices.iter().map(|&i| targets[i]).collect();
 			result.direction.insert(horizon.clone(), selected);
@@ -312,6 +334,11 @@ impl PreparedTargets {
 		for (horizon, strengths) in &self.stop_levels_strength {
 			let selected: Vec<f64> = indices.iter().map(|&i| strengths[i]).collect();
 			result.stop_levels_strength.insert(horizon.clone(), selected);
+		}
+
+		for (horizon, strengths) in &self.trade_strength {
+			let selected: Vec<f64> = indices.iter().map(|&i| strengths[i]).collect();
+			result.trade_strength.insert(horizon.clone(), selected);
 		}
 
 		for (horizon, strengths) in &self.direction_strength {
@@ -348,6 +375,13 @@ impl PreparedTargets {
 				.insert(horizon.clone(), calculate_class_distribution(&valid_targets));
 		}
 
+		for (horizon, targets) in &self.trade {
+			let valid_targets: Vec<i32> = targets.iter().filter(|&&t| t >= 0).copied().collect();
+			stats
+				.trade_stats
+				.insert(horizon.clone(), calculate_class_distribution(&valid_targets));
+		}
+
 		for (horizon, targets) in &self.direction {
 			let valid_targets: Vec<i32> = targets.iter().filter(|&&t| t >= 0).copied().collect();
 			stats
@@ -371,6 +405,7 @@ impl PreparedTargets {
 pub enum TargetType {
 	PriceLevel,
 	StopLevel,
+	Trade,
 	Direction,
 	Volatility,
 	Sentiment,
@@ -382,6 +417,7 @@ pub enum TargetType {
 pub struct TargetStatistics {
 	pub price_level_stats: HashMap<String, ClassDistribution>,
 	pub stop_level_stats: HashMap<String, ClassDistribution>,
+	pub trade_stats: HashMap<String, ClassDistribution>,
 	pub direction_stats: HashMap<String, ClassDistribution>,
 	pub volatility_stats: HashMap<String, ClassDistribution>,
 	pub sentiment_stats: HashMap<String, ClassDistribution>,
@@ -393,6 +429,7 @@ impl TargetStatistics {
 		Self {
 			price_level_stats: HashMap::new(),
 			stop_level_stats: HashMap::new(),
+			trade_stats: HashMap::new(),
 			direction_stats: HashMap::new(),
 			volatility_stats: HashMap::new(),
 			sentiment_stats: HashMap::new(),
@@ -442,6 +479,12 @@ impl TargetGenerator {
 			}
 		}
 
+		if self.config.trade.enabled {
+			for horizon in &self.config.horizons {
+				names.push(format!("trade_{}", horizon));
+			}
+		}
+
 		if self.config.direction.enabled {
 			for horizon in &self.config.horizons {
 				names.push(format!("direction_{}", horizon));
@@ -476,6 +519,9 @@ impl TargetGenerator {
 			count += self.config.horizons.len();
 		}
 		if self.config.stop_level.enabled {
+			count += self.config.horizons.len();
+		}
+		if self.config.trade.enabled {
 			count += self.config.horizons.len();
 		}
 		if self.config.direction.enabled {
@@ -544,6 +590,7 @@ impl TargetGenerator {
 		let direction_params = &calibrated_params.direction;
 		let price_level_params = &calibrated_params.price_levels;
 		let stop_level_params = &calibrated_params.stop_levels;
+		let trade_params = &calibrated_params.trade;
 		let volatility_params = &calibrated_params.volatility;
 		let sentiment_params = &calibrated_params.sentiment;
 		let volume_params = &calibrated_params.volume;
@@ -584,6 +631,18 @@ impl TargetGenerator {
 			)?;
 			prepared_targets.stop_levels = stop_targets;
 			prepared_targets.stop_levels_strength = stop_strengths;
+		}
+
+		if self.config.trade.enabled {
+			let (trade_targets, trade_strengths) = trade::generate_trade_targets(
+				df,
+				&self.config.horizons,
+				sequence_indices,
+				sequence_length,
+				trade_params,
+			)?;
+			prepared_targets.trade = trade_targets;
+			prepared_targets.trade_strength = trade_strengths;
 		}
 
 		if self.config.direction.enabled {

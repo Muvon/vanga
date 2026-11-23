@@ -79,6 +79,8 @@ pub(crate) struct ScoredRow {
 	pub ref_price: Option<f64>,
 	pub stop_price: Option<f64>,
 	pub stop_is_bullish: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub stop_distance: Option<f64>,
 	/// [low, high] prices of all five classes of the head, in class order: the price head's zones or the stop
 	/// head's adverse zones. A trade rule needs the whole distribution, not only the most likely class.
 	pub class_bands: Option<[[f64; 2]; CLASSES]>,
@@ -331,6 +333,7 @@ fn head_type(name: &str) -> Result<(TargetType, &str)> {
 	let kind = match target {
 		"price_level" | "price_levels" => TargetType::PriceLevel,
 		"stop_level" | "stop_levels" => TargetType::StopLevel,
+		"trade" => TargetType::Trade,
 		"direction" => TargetType::Direction,
 		"volatility" => TargetType::Volatility,
 		"sentiment" => TargetType::Sentiment,
@@ -345,6 +348,7 @@ fn head_probabilities(parsed: &ParsedOutput, kind: TargetType) -> Result<[f64; C
 	let probs = match kind {
 		TargetType::PriceLevel => parsed.price_levels.clone(),
 		TargetType::StopLevel => parsed.stop_levels.clone(),
+		TargetType::Trade => parsed.trade.clone(),
 		TargetType::Direction => parsed.direction.as_ref().map(|p| {
 			vec![
 				p.dump_probability,
@@ -402,6 +406,7 @@ pub(crate) fn head_confidence(result: Option<&PredictionResult>, kind: TargetTyp
 	let confidence = match kind {
 		TargetType::PriceLevel => result.price_levels.as_ref().map(|p| p.confidence),
 		TargetType::StopLevel => result.stop_levels.as_ref().map(|p| p.confidence),
+		TargetType::Trade => result.trade.as_ref().map(|p| p.confidence),
 		TargetType::Direction => result.direction.as_ref().map(|p| p.confidence),
 		TargetType::Volatility => result.volatility.as_ref().map(|p| p.confidence),
 		TargetType::Sentiment => result.sentiment.as_ref().map(|p| p.confidence),
@@ -658,10 +663,10 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	// The production loader permits RF fallback. Evaluation must fail on missing
 	// hybrid artifacts instead of quietly scoring a different model.
 	for (i, head) in model.models.iter().enumerate() {
-		let rf_meta = PathBuf::from(format!("{}_{}.smartcore.meta", base.display(), i));
-		if (saved.model.xgboost.enabled || rf_meta.exists())
-			&& (!rf_meta.is_file()
-				|| !PathBuf::from(format!("{}_{}.smartcore.model", base.display(), i)).is_file()
+		let hybrid_base = format!("{}_{}", base.display(), i);
+		if (saved.model.xgboost.enabled
+			|| crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_base))
+			&& (!crate::model::xgboost::XGBoostRegressor::model_files_exist(&hybrid_base)
 				|| head.xgboost_model.as_ref().is_none_or(|rf| !rf.is_trained()))
 		{
 			return Err(VangaError::model(format!(
@@ -845,6 +850,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 		label_config.horizons = vec![horizon.clone()];
 		label_config.price_level.enabled = kinds.contains(&TargetType::PriceLevel);
 		label_config.stop_level.enabled = kinds.contains(&TargetType::StopLevel);
+		label_config.trade.enabled = kinds.contains(&TargetType::Trade);
 		label_config.direction.enabled = kinds.contains(&TargetType::Direction);
 		label_config.volatility.enabled = kinds.contains(&TargetType::Volatility);
 		label_config.sentiment.enabled = kinds.contains(&TargetType::Sentiment);
@@ -933,6 +939,21 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 					.map(|(index, _)| index)
 					.ok_or_else(|| VangaError::model("Empty probabilities"))?;
 				let action = action_prices.for_head(*kind, pred_bin)?;
+				let stop_distance = if *kind == TargetType::Trade {
+					let params = calibrated.get_trade(horizon).ok_or_else(|| {
+						VangaError::model(format!("Missing saved trade parameters for {horizon}"))
+					})?;
+					Some(
+						crate::targets::trade::trade_anchor_stop_distance(
+							&processed_ohlcv[start..end],
+							params.horizon_bars,
+							&params.definition,
+						)?
+						.1,
+					)
+				} else {
+					None
+				};
 				let true_bin = *labels
 					.get_targets(horizon, *kind)
 					.and_then(|values| values.get(anchor_index))
@@ -959,6 +980,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 					ref_price: action.ref_price,
 					stop_price: action.stop_price,
 					stop_is_bullish: action.stop_is_bullish,
+					stop_distance,
 					class_bands: action.class_bands,
 					opposite_side_class_bands: action.opposite_side_class_bands,
 				});

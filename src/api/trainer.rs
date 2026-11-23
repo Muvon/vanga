@@ -258,6 +258,7 @@ fn validate_prepared_targets_balance(targets: &PreparedTargets, data_name: &str)
 	let target_types = [
 		(TargetType::PriceLevel, "Price Level"),
 		(TargetType::StopLevel, "Stop Level"),
+		(TargetType::Trade, "Trade"),
 		(TargetType::Direction, "Direction"),
 		(TargetType::Volatility, "Volatility"),
 		(TargetType::Sentiment, "Sentiment"),
@@ -1899,6 +1900,7 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 			(TargetType::StopLevel, parts[2].to_string())
 		} else if parts.len() == 2 {
 			let target_type = match parts[0] {
+				"trade" => TargetType::Trade,
 				"direction" => TargetType::Direction,
 				"volatility" => TargetType::Volatility,
 				"sentiment" => TargetType::Sentiment,
@@ -2067,13 +2069,14 @@ fn extract_targets_for_multi_model(targets: &PreparedTargets, target_names: &[St
 		let target_data = match target_type {
             "price_level" => targets.price_levels.get(horizon),
             "stop_level" => targets.stop_levels.get(horizon),
+			"trade" => targets.trade.get(horizon),
             "direction" => targets.direction.get(horizon),
             "volatility" => targets.volatility.get(horizon),
             "sentiment" => targets.sentiment.get(horizon),
             "volume" => targets.volume.get(horizon),
             _ => {
                 return Err(VangaError::DataError(format!(
-                "Unknown target type '{}' - supported types: price_level, stop_level, direction, volatility, sentiment, volume",
+                "Unknown target type '{}' - supported types: price_level, stop_level, trade, direction, volatility, sentiment, volume",
                 target_type
             )))
             }
@@ -2136,6 +2139,7 @@ fn generate_target_name(target_type: crate::targets::TargetType, horizon: &str) 
 	let target_type_str = match target_type {
 		crate::targets::TargetType::PriceLevel => "price_level",
 		crate::targets::TargetType::StopLevel => "stop_level",
+		crate::targets::TargetType::Trade => "trade",
 		crate::targets::TargetType::Direction => "direction",
 		crate::targets::TargetType::Volatility => "volatility",
 		crate::targets::TargetType::Sentiment => "sentiment",

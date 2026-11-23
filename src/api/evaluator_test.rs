@@ -22,6 +22,7 @@ fn row(true_bin: usize, pred_bin: usize, max_prob: f64, confidence: f64) -> Scor
 		ref_price: None,
 		stop_price: None,
 		stop_is_bullish: None,
+		stop_distance: None,
 		class_bands: None,
 		opposite_side_class_bands: None,
 	}

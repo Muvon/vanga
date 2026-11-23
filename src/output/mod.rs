@@ -16,6 +16,8 @@ pub mod post_processor;
 pub mod prediction_types;
 pub mod sequence_statistics;
 pub mod structures;
+#[cfg(test)]
+mod trade_prediction_test;
 
 // Re-export main types from new modular structure
 pub use formatter::OutputFormatter;
@@ -23,7 +25,7 @@ pub use metadata::{ConfidenceScore, DataQuality, PredictionMetadata};
 pub use multi_target_parser::{DirectionOutput, MultiTargetParser, ParsedOutput};
 pub use post_processor::PostProcessor;
 pub use prediction_types::{
-	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, SentimentPrediction, VolatilityPrediction,
-	VolumePrediction,
+	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, SentimentPrediction, TradePrediction,
+	TradePrices, VolatilityPrediction, VolumePrediction,
 };
 pub use sequence_statistics::SequenceStatistics;

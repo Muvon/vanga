@@ -15,6 +15,8 @@ pub mod bias_correction;
 pub mod bias_correction_integration_test;
 pub mod calibration;
 
+pub mod boosted_backend;
+
 pub mod lstm;
 pub mod lstm_simple;
 pub mod multi_target;
@@ -31,6 +33,9 @@ pub mod smartcore_backend_test;
 
 #[cfg(test)]
 pub mod blend_weight_test;
+
+#[cfg(test)]
+pub mod boosted_backend_test;
 
 pub use attention::{AttentionFactory, AttentionModule, MultiHeadAttention};
 pub use attention_loss::{AttentionLossConfig, AttentionLossFactory, AttentionWeightedLoss};

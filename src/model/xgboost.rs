@@ -4,20 +4,40 @@
 //! as described in the paper. It takes LSTM features (z = h_n) and learns
 //! the nonlinear mapping ŷ = f(z) = Σ(m=1 to M) f_m(z).
 //!
-//! **UPDATED**: Now uses SmartCore backend for better performance and reliability.
+//! The configured objective selects either the SmartCore forest or Forust boosted trees.
 
 use crate::config::model::XGBoostConfig;
-use crate::model::smartcore_backend::SmartCoreRegressor;
+use crate::model::boosted_backend::{BoostedTrees, BOOSTED_META_SUFFIX, BOOSTED_MODEL_SUFFIX};
+use crate::model::smartcore_backend::{
+	SmartCoreRegressor, SMARTCORE_META_SUFFIX, SMARTCORE_MODEL_SUFFIX,
+};
 use crate::utils::error::{Result, VangaError};
 
 use candle_core::{Device, Tensor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// XGBoost regressor using SmartCore backend
+enum TreeModel {
+	// Both boxed: the two models differ in size by hundreds of bytes.
+	Forest(Box<SmartCoreRegressor>),
+	Boosted(Box<BoostedTrees>),
+}
+
+fn remove_model_file_if_exists(path: &str, suffix: &str) -> Result<()> {
+	let file_path = format!("{}{}", path, suffix);
+	match std::fs::remove_file(&file_path) {
+		Ok(()) => Ok(()),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(error) => Err(VangaError::IoError(format!(
+			"Failed to remove stale model file {}: {}",
+			file_path, error
+		))),
+	}
+}
+
+/// Hybrid tree regressor selected by the existing XGBoost configuration
 pub struct XGBoostRegressor {
-	/// SmartCore backend (replaces problematic xgb crate)
-	backend: SmartCoreRegressor,
+	model: TreeModel,
 }
 
 /// XGBoost model metadata for persistence (backward compatibility)
@@ -30,15 +50,19 @@ pub struct XGBoostMetadata {
 }
 
 impl XGBoostRegressor {
-	/// Create new XGBoost regressor (now using SmartCore backend)
+	/// Create a tree regressor selected by objective
 	pub fn new(config: XGBoostConfig, device: Device) -> Self {
-		log::info!("🔄 Creating XGBoost regressor with SmartCore backend");
-		Self {
-			backend: SmartCoreRegressor::new(config, device),
-		}
+		let model = if config.objective == "BoostedTrees" {
+			log::info!("🔄 Creating XGBoost regressor with boosted trees backend");
+			TreeModel::Boosted(Box::new(BoostedTrees::new(config, device)))
+		} else {
+			log::info!("🔄 Creating XGBoost regressor with SmartCore backend");
+			TreeModel::Forest(Box::new(SmartCoreRegressor::new(config, device)))
+		};
+		Self { model }
 	}
 
-	/// Train XGBoost model on LSTM features (now using SmartCore)
+	/// Train the selected tree model on LSTM features
 	///
 	/// # Arguments
 	/// * `features` - LSTM feature tensor [batch_size, feature_dim]
@@ -55,11 +79,13 @@ impl XGBoostRegressor {
 		val_features: Option<&Tensor>,
 		val_targets: Option<&Tensor>,
 	) -> Result<()> {
-		log::info!("🔄 Starting XGBoost training phase (SmartCore backend)...");
-		self.backend.train(features, targets, val_features, val_targets)
+		match &mut self.model {
+			TreeModel::Forest(model) => model.train(features, targets, val_features, val_targets),
+			TreeModel::Boosted(model) => model.train(features, targets, val_features, val_targets),
+		}
 	}
 
-	/// Make predictions using trained XGBoost model (now using SmartCore)
+	/// Make predictions using the trained tree model
 	///
 	/// # Arguments
 	/// * `features` - LSTM feature tensor [batch_size, feature_dim]
@@ -67,63 +93,120 @@ impl XGBoostRegressor {
 	/// # Returns
 	/// * `Result<Tensor>` - Predictions tensor [batch_size, output_dim]
 	pub fn predict(&self, features: &Tensor) -> Result<Tensor> {
-		self.backend.predict(features)
+		match &self.model {
+			TreeModel::Forest(model) => model.predict(features),
+			TreeModel::Boosted(model) => model.predict(features),
+		}
 	}
 
 	/// Check if model is trained
 	pub fn is_trained(&self) -> bool {
-		self.backend.is_trained()
+		match &self.model {
+			TreeModel::Forest(model) => model.is_trained(),
+			TreeModel::Boosted(model) => model.is_trained(),
+		}
 	}
 
 	/// Get feature importance scores
 	pub fn get_feature_importance(&self) -> Option<&HashMap<String, f32>> {
-		self.backend.get_feature_importance()
+		match &self.model {
+			TreeModel::Forest(model) => model.get_feature_importance(),
+			TreeModel::Boosted(_) => None,
+		}
 	}
 
 	/// Get XGBoost configuration
 	pub fn get_config(&self) -> &XGBoostConfig {
-		self.backend.get_config()
+		match &self.model {
+			TreeModel::Forest(model) => model.get_config(),
+			TreeModel::Boosted(model) => model.get_config(),
+		}
 	}
 
 	/// Store the LSTM share of the blend chosen on validation data
 	pub fn set_lstm_blend_weight(&mut self, weight: f32) {
-		self.backend.set_lstm_blend_weight(weight);
+		match &mut self.model {
+			TreeModel::Forest(model) => model.set_lstm_blend_weight(weight),
+			TreeModel::Boosted(model) => model.set_lstm_blend_weight(weight),
+		}
 	}
 
 	/// Store the exponent applied to the forest's vote shares
 	pub fn set_forest_vote_power(&mut self, power: f32) {
-		self.backend.set_forest_vote_power(power);
+		match &mut self.model {
+			TreeModel::Forest(model) => model.set_forest_vote_power(power),
+			TreeModel::Boosted(model) => model.set_forest_vote_power(power),
+		}
+	}
+
+	pub fn set_seed(&mut self, seed: u64) {
+		match &mut self.model {
+			TreeModel::Forest(model) => model.set_seed(seed),
+			TreeModel::Boosted(model) => model.set_seed(seed),
+		}
 	}
 
 	/// Get access to the SmartCore backend for advanced operations
 	pub fn get_backend(&self) -> Option<&SmartCoreRegressor> {
-		Some(&self.backend)
+		match &self.model {
+			TreeModel::Forest(model) => Some(model.as_ref()),
+			TreeModel::Boosted(_) => None,
+		}
 	}
 
 	/// Extract feature names from trained XGBoost model
 	pub fn extract_feature_names(&mut self) -> Result<Vec<String>> {
-		let feature_dim = self.backend.get_config().feature_dim;
+		let feature_dim = self.get_config().feature_dim;
 		let feature_names: Vec<String> = (0..feature_dim).map(|i| format!("lstm_feature_{}", i)).collect();
 
-		log::info!("📊 Generated {} feature names for SmartCore model", feature_names.len());
+		log::info!("📊 Generated {} feature names for tree model", feature_names.len());
 		Ok(feature_names)
 	}
 
 	/// Set feature importance manually (for compatibility)
 	pub fn set_feature_importance(&mut self, importance: HashMap<String, f32>) {
 		log::info!("📊 Feature importance set manually: {} features", importance.len());
-		log::warn!("⚠️ Manual feature importance setting not supported with SmartCore backend");
+		log::warn!("⚠️ Manual feature importance setting is not supported by tree backends");
 	}
 
 	/// Save model to file
 	pub fn save_model(&self, path: &str) -> Result<()> {
-		self.backend.save_model(path)
+		match &self.model {
+			TreeModel::Forest(model) => {
+				model.save_model(path)?;
+				remove_model_file_if_exists(path, BOOSTED_META_SUFFIX)?;
+				remove_model_file_if_exists(path, BOOSTED_MODEL_SUFFIX)
+			}
+			TreeModel::Boosted(model) => {
+				model.save_model(path)?;
+				remove_model_file_if_exists(path, SMARTCORE_META_SUFFIX)?;
+				remove_model_file_if_exists(path, SMARTCORE_MODEL_SUFFIX)
+			}
+		}
 	}
 
 	/// Load model from file
 	pub fn load_model(path: &str, device: Device) -> Result<Self> {
-		let backend = SmartCoreRegressor::load_model(path, device)?;
-		Ok(Self { backend })
+		let boosted_metadata = format!("{}{}", path, BOOSTED_META_SUFFIX);
+		let model = if std::path::Path::new(&boosted_metadata).exists() {
+			TreeModel::Boosted(Box::new(BoostedTrees::load_model(path, device)?))
+		} else {
+			TreeModel::Forest(Box::new(SmartCoreRegressor::load_model(path, device)?))
+		};
+		Ok(Self { model })
+	}
+
+	pub fn model_metadata_exists(path: &str) -> bool {
+		std::path::Path::new(&format!("{}{}", path, BOOSTED_META_SUFFIX)).exists()
+			|| std::path::Path::new(&format!("{}{}", path, SMARTCORE_META_SUFFIX)).exists()
+	}
+
+	pub fn model_files_exist(path: &str) -> bool {
+		let boosted = std::path::Path::new(&format!("{}{}", path, BOOSTED_META_SUFFIX)).is_file()
+			&& std::path::Path::new(&format!("{}{}", path, BOOSTED_MODEL_SUFFIX)).is_file();
+		let forest = std::path::Path::new(&format!("{}{}", path, SMARTCORE_META_SUFFIX)).is_file()
+			&& std::path::Path::new(&format!("{}{}", path, SMARTCORE_MODEL_SUFFIX)).is_file();
+		boosted || forest
 	}
 
 	/// Determine number of classes from target tensor shape

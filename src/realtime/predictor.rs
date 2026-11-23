@@ -674,6 +674,7 @@ impl StreamingPredictor {
 			current_vwap_price: ml_prediction.current_vwap_price,
 			price_levels: ml_prediction.price_levels.clone(),
 			stop_levels: ml_prediction.stop_levels.clone(),
+			trade: ml_prediction.trade.clone(),
 			direction: Some(direction),
 			volatility: Some(volatility),
 			sentiment: ml_prediction.sentiment.clone(),

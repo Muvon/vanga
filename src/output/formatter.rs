@@ -9,7 +9,7 @@ use crate::data::structures::MarketDataRow;
 use crate::output::confidence_calculator::{ConfidenceCalculator, ConfidenceConfig};
 use crate::output::multi_target_parser::{DirectionOutput, MultiTargetParser, VolatilityOutput};
 use crate::output::structures::{
-	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, VolatilityPrediction,
+	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, TradePrediction, VolatilityPrediction,
 };
 use crate::targets::PreparedTargets;
 // Import reconstruction methods from target modules
@@ -573,6 +573,40 @@ impl OutputFormatter {
 						horizon
 					);
 				}
+			}
+
+			if let Some(trade_probabilities) = parsed_output.trade {
+				let params = self
+					.calibrated_parameters
+					.as_ref()
+					.and_then(|params| params.get_trade(horizon))
+					.ok_or_else(|| {
+						VangaError::ConfigError(format!(
+							"No saved trade parameters found for horizon: {}",
+							horizon
+						))
+					})?;
+				let sequence = self.sequence_ohlcv.as_deref().ok_or_else(|| {
+					VangaError::PredictionError("OHLCV sequence data not available for trade output".to_string())
+				})?;
+				let (anchor, stop_distance) = crate::targets::trade::trade_anchor_stop_distance(
+					sequence,
+					params.horizon_bars,
+					&params.definition,
+				)?;
+				let probabilities = trade_probabilities.try_into().map_err(|values: Vec<f64>| {
+					VangaError::PredictionError(format!(
+						"Expected {} trade probabilities, got {}",
+						NUM_CLASSES,
+						values.len()
+					))
+				})?;
+				result = result.with_trade(TradePrediction::new(
+					probabilities,
+					anchor,
+					stop_distance,
+					&params.definition,
+				)?);
 			}
 
 			if let Some(direction_output) = parsed_output.direction {

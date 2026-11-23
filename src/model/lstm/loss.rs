@@ -522,6 +522,7 @@ impl LSTMModel {
 			match target_type {
 				TargetType::PriceLevel => "PriceLevel",
 				TargetType::StopLevel => "StopLevel",
+				TargetType::Trade => "Trade",
 				TargetType::Direction => "Direction",
 				TargetType::Volatility => "Volatility",
 				TargetType::Sentiment => "Sentiment",

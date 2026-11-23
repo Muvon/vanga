@@ -12,6 +12,7 @@
 //! - 4h: Moderate noise, moderate sensitivity
 //! - 24h: Low noise, lower sensitivity
 
+use crate::config::training::TradeDefinition;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -24,6 +25,9 @@ pub struct CalibratedParameters {
 	pub price_levels: HashMap<String, PriceLevelParams>,
 	/// Stop level parameters per horizon
 	pub stop_levels: HashMap<String, StopLevelParams>,
+	/// Fixed trade parameters per horizon
+	#[serde(default)]
+	pub trade: HashMap<String, TradeParams>,
 	/// Volatility parameters per horizon
 	pub volatility: HashMap<String, VolatilityParams>,
 	/// Sentiment parameters per horizon
@@ -65,6 +69,11 @@ impl CalibratedParameters {
 		self.stop_levels.get(horizon)
 	}
 
+	/// Get the fixed trade parameters for a specific horizon
+	pub fn get_trade(&self, horizon: &str) -> Option<&TradeParams> {
+		self.trade.get(horizon)
+	}
+
 	/// Get all calibrated horizons
 	pub fn get_horizons(&self) -> Vec<String> {
 		if !self.metadata.horizons.is_empty() {
@@ -84,6 +93,7 @@ impl CalibratedParameters {
 			.keys()
 			.chain(self.price_levels.keys())
 			.chain(self.stop_levels.keys())
+			.chain(self.trade.keys())
 			.chain(self.volatility.keys())
 			.chain(self.sentiment.keys())
 			.chain(self.volume.keys())
@@ -117,12 +127,20 @@ impl CalibratedParameters {
 		validate_target_map("direction", &self.direction, &horizons)?;
 		validate_target_map("price_levels", &self.price_levels, &horizons)?;
 		validate_target_map("stop_levels", &self.stop_levels, &horizons)?;
+		validate_target_map("trade", &self.trade, &horizons)?;
 		validate_target_map("volatility", &self.volatility, &horizons)?;
 		validate_target_map("sentiment", &self.sentiment, &horizons)?;
 		validate_target_map("volume", &self.volume, &horizons)?;
 
 		Ok(())
 	}
+}
+
+/// Saved inside the binary model record, whose format cannot hold flattened fields.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TradeParams {
+	pub definition: TradeDefinition,
+	pub horizon_bars: usize,
 }
 
 /// Direction target parameters

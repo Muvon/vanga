@@ -340,7 +340,7 @@ pub struct XGBoostConfig {
 	pub max_depth: usize, // Maximum tree depth
 
 	/// SmartCore algorithm and evaluation
-	pub objective: String, // "RandomForest" or "DecisionTree"
+	pub objective: String, // "RandomForest", "DecisionTree", or "BoostedTrees"
 	pub eval_metric: String, // "multiclass_accuracy", etc.
 
 	/// Feature importance analysis
@@ -365,6 +365,64 @@ pub struct XGBoostConfig {
 	/// frequencies; below 1 flattens them, 1 leaves them as counted.
 	#[serde(default = "default_forest_vote_power")]
 	pub forest_vote_power: f32,
+
+	/// Gradient-boosted tree settings. Ignored unless objective is "BoostedTrees".
+	#[serde(default)]
+	pub boosted: BoostedTreesConfig,
+}
+
+pub const DEFAULT_BOOSTED_LEARNING_RATE: f32 = 0.03;
+pub const DEFAULT_BOOSTED_MAX_LEAVES: usize = 8;
+pub const DEFAULT_BOOSTED_L2: f32 = 10.0;
+pub const DEFAULT_BOOSTED_SUBSAMPLE: f32 = 0.7;
+pub const DEFAULT_BOOSTED_COLSAMPLE_BYTREE: f64 = 0.5;
+pub const DEFAULT_BOOSTED_EARLY_STOPPING_ROUNDS: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoostedTreesConfig {
+	pub learning_rate: f32,
+	pub max_leaves: usize,
+	pub l2: f32,
+	pub subsample: f32,
+	pub colsample_bytree: f64,
+	pub early_stopping_rounds: usize,
+}
+
+impl Default for BoostedTreesConfig {
+	fn default() -> Self {
+		Self {
+			learning_rate: DEFAULT_BOOSTED_LEARNING_RATE,
+			max_leaves: DEFAULT_BOOSTED_MAX_LEAVES,
+			l2: DEFAULT_BOOSTED_L2,
+			subsample: DEFAULT_BOOSTED_SUBSAMPLE,
+			colsample_bytree: DEFAULT_BOOSTED_COLSAMPLE_BYTREE,
+			early_stopping_rounds: DEFAULT_BOOSTED_EARLY_STOPPING_ROUNDS,
+		}
+	}
+}
+
+impl BoostedTreesConfig {
+	pub fn validate(&self) -> Result<(), String> {
+		if !(0.0..=1.0).contains(&self.learning_rate) || self.learning_rate == 0.0 {
+			return Err("model.xgboost.boosted.learning_rate must be in (0, 1]".to_string());
+		}
+		if self.max_leaves < 2 {
+			return Err("model.xgboost.boosted.max_leaves must be at least 2".to_string());
+		}
+		if !self.l2.is_finite() || self.l2 < 0.0 {
+			return Err("model.xgboost.boosted.l2 must be finite and at least 0".to_string());
+		}
+		if !(0.0..=1.0).contains(&self.subsample) || self.subsample == 0.0 {
+			return Err("model.xgboost.boosted.subsample must be in (0, 1]".to_string());
+		}
+		if !(0.0..=1.0).contains(&self.colsample_bytree) || self.colsample_bytree == 0.0 {
+			return Err("model.xgboost.boosted.colsample_bytree must be in (0, 1]".to_string());
+		}
+		if self.early_stopping_rounds == 0 {
+			return Err("model.xgboost.boosted.early_stopping_rounds must be at least 1".to_string());
+		}
+		Ok(())
+	}
 }
 
 fn default_forest_vote_power() -> f32 {
@@ -744,6 +802,11 @@ impl ModelConfig {
 			log::debug!("LayerNorm enabled with position: {:?}", self.layer_norm.position);
 		}
 
+		self.xgboost
+			.boosted
+			.validate()
+			.map_err(crate::utils::error::VangaError::config)?;
+
 		Ok(())
 	}
 }
@@ -765,6 +828,7 @@ impl Default for XGBoostConfig {
 			lstm_blend_weight: default_lstm_blend_weight(),
 			fit_blend_weight: false,
 			forest_vote_power: default_forest_vote_power(),
+			boosted: BoostedTreesConfig::default(),
 		}
 	}
 }

@@ -796,7 +796,7 @@ impl LSTMModel {
 		if let Some(xgb_model) = &self.xgboost_model {
 			// Only save if XGBoost model is trained
 			if xgb_model.is_trained() {
-				// Use the base path directly - SmartCore will add its own extensions
+				// The selected tree backend adds its own extensions to the shared base path.
 				match xgb_model.save_model(&path.to_string_lossy()) {
 					Ok(_) => {
 						log::debug!("XGBoost model saved to: {}", path.display());
@@ -993,8 +993,8 @@ impl LSTMModel {
 		model.trained = true;
 
 		// Load XGBoost model if present (hybrid model persistence)
-		let smartcore_meta_path = format!("{}.smartcore.meta", path.to_string_lossy());
-		if std::path::Path::new(&smartcore_meta_path).exists() {
+		let hybrid_model_path = path.to_string_lossy();
+		if crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_model_path) {
 			log::info!("🔄 Loading XGBoost model from: {}", path.display());
 			match crate::model::xgboost::XGBoostRegressor::load_model(&path.to_string_lossy(), model.device.clone()) {
 				Ok(xgb_model) => {
@@ -1019,7 +1019,7 @@ impl LSTMModel {
                              - Calculated features: {} × {} = {}\n\
                              \n\
                              SOLUTION:\n\
-                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.*\n\
+                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.* models/BTCUSDT_*.boosted.*\n\
                              2. Retrain the model with your current LSTM configuration\n\
                              3. Or update your LSTM config to match the trained model\n\
                              \n\
@@ -1056,7 +1056,7 @@ impl LSTMModel {
 		} else {
 			log::debug!(
 				"No XGBoost model found at: {} - using pure LSTM prediction",
-				smartcore_meta_path
+				hybrid_model_path
 			);
 			model.xgboost_model = None;
 		}
@@ -1125,8 +1125,8 @@ impl LSTMModel {
 		model.trained = true;
 
 		// Load XGBoost model if present (hybrid model persistence)
-		let smartcore_meta_path = format!("{}.smartcore.meta", path.to_string_lossy());
-		if std::path::Path::new(&smartcore_meta_path).exists() {
+		let hybrid_model_path = path.to_string_lossy();
+		if crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_model_path) {
 			log::info!("🔄 Loading XGBoost model from: {}", path.display());
 			match crate::model::xgboost::XGBoostRegressor::load_model(&path.to_string_lossy(), model.device.clone()) {
 				Ok(xgb_model) => {
@@ -1151,7 +1151,7 @@ impl LSTMModel {
                              - Calculated features: {} × {} = {}\n\
                              \n\
                              SOLUTION:\n\
-                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.*\n\
+                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.* models/BTCUSDT_*.boosted.*\n\
                              2. Retrain the model with your current LSTM configuration\n\
                              3. Or update your LSTM config to match the trained model\n\
                              \n\
@@ -1188,7 +1188,7 @@ impl LSTMModel {
 		} else {
 			log::debug!(
 				"No XGBoost model found at: {} - using pure LSTM prediction",
-				smartcore_meta_path
+				hybrid_model_path
 			);
 			model.xgboost_model = None;
 		}

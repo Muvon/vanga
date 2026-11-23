@@ -670,6 +670,7 @@ impl LSTMModel {
 						predictions_tensor
 					}
 				}
+				TargetType::Trade => predictions_tensor,
 				TargetType::Direction => {
 					// For Direction: Keep multi-class probabilities (don't convert to indices)
 					let tensor_shape = predictions_tensor.shape();
@@ -1211,6 +1212,7 @@ mod tests {
 			max_depth: 6,
 			objective: "RandomForest".to_string(),
 			eval_metric: "multiclass_accuracy".to_string(),
+			boosted: Default::default(),
 			save_feature_importance: true,
 			importance_method: "permutation".to_string(),
 			lstm_blend_weight: 0.2,

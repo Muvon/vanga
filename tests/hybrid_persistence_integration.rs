@@ -41,6 +41,7 @@ async fn test_hybrid_model_persistence_and_inference() -> Result<()> {
 		max_depth: 3,
 		objective: "RandomForest".to_string(),
 		eval_metric: "multiclass_accuracy".to_string(),
+		boosted: Default::default(),
 		save_feature_importance: true,
 		importance_method: "permutation".to_string(),
 		lstm_blend_weight: 0.2,
@@ -136,8 +137,8 @@ async fn test_hybrid_model_persistence_and_inference() -> Result<()> {
 		"LSTM config should be saved"
 	);
 	assert!(
-		std::path::Path::new(&format!("{}.smartcore.meta", model_path.to_string_lossy())).exists(),
-		"SmartCore metadata should be saved"
+		vanga::model::xgboost::XGBoostRegressor::model_files_exist(&model_path.to_string_lossy()),
+		"Tree model files should be saved"
 	);
 
 	println!("✅ Hybrid model saved successfully");

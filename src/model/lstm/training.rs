@@ -1739,6 +1739,7 @@ impl LSTMModel {
 					match target_type {
 						TargetType::PriceLevel
 						| TargetType::StopLevel
+						| TargetType::Trade
 						| TargetType::Direction
 						| TargetType::Volatility
 						| TargetType::Sentiment
@@ -2048,6 +2049,7 @@ impl LSTMModel {
 				match target_type {
 					TargetType::PriceLevel
 					| TargetType::StopLevel
+					| TargetType::Trade
 					| TargetType::Direction
 					| TargetType::Volatility
 					| TargetType::Sentiment
@@ -3018,7 +3020,9 @@ impl LSTMModel {
 
 		if let Some((target_name, target_type)) = &self.target_context {
 			let num_classes = targets.shape()[1];
-			xgb_config.objective = crate::model::xgboost::get_objective_for_target(target_name, num_classes);
+			if xgb_config.objective != "BoostedTrees" {
+				xgb_config.objective = crate::model::xgboost::get_objective_for_target(target_name, num_classes);
+			}
 			xgb_config.eval_metric = crate::model::xgboost::get_eval_metric_for_target(target_name, num_classes);
 
 			log::info!(
@@ -3066,9 +3070,7 @@ impl LSTMModel {
 			let mut candidate_config = xgb_config.clone();
 			candidate_config.max_depth = pooled_forest_depth(configured_depth, own_rows, candidate_rows);
 			let mut regressor = crate::model::xgboost::XGBoostRegressor::new(candidate_config, self.device.clone());
-			if let Some(backend) = regressor.get_backend() {
-				backend.set_seed(config.training.seed);
-			}
+			regressor.set_seed(config.training.seed);
 			regressor.train(
 				features,
 				candidate_targets,

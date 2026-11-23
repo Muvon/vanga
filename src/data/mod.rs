@@ -501,6 +501,9 @@ impl DataPipeline {
 		if config.targets.stop_level {
 			target_types.push(crate::targets::TargetType::StopLevel);
 		}
+		if config.targets.trade {
+			target_types.push(crate::targets::TargetType::Trade);
+		}
 		if config.targets.direction {
 			target_types.push(crate::targets::TargetType::Direction);
 		}
@@ -1229,6 +1232,7 @@ impl DataPipeline {
 			let target_name = match target_type {
 				crate::targets::TargetType::PriceLevel => format!("price_level_{}", horizon),
 				crate::targets::TargetType::StopLevel => format!("stop_level_{}", horizon),
+				crate::targets::TargetType::Trade => format!("trade_{}", horizon),
 				crate::targets::TargetType::Direction => format!("direction_{}", horizon),
 				crate::targets::TargetType::Volatility => format!("volatility_{}", horizon),
 				crate::targets::TargetType::Sentiment => format!("sentiment_{}", horizon),
@@ -1242,6 +1246,9 @@ impl DataPipeline {
 				}
 				crate::targets::TargetType::StopLevel => {
 					targets.stop_levels.insert(horizon.clone(), vec![-1; num_sequences]);
+				}
+				crate::targets::TargetType::Trade => {
+					targets.trade.insert(horizon.clone(), vec![-1; num_sequences]);
 				}
 				crate::targets::TargetType::Direction => {
 					targets.direction.insert(horizon.clone(), vec![-1; num_sequences]);
@@ -1276,6 +1283,11 @@ impl DataPipeline {
 							}
 							crate::targets::TargetType::StopLevel => {
 								if let Some(targets_vec) = targets.stop_levels.get_mut(&target_data.horizon) {
+									targets_vec[new_idx] = target_data.class;
+								}
+							}
+							crate::targets::TargetType::Trade => {
+								if let Some(targets_vec) = targets.trade.get_mut(&target_data.horizon) {
 									targets_vec[new_idx] = target_data.class;
 								}
 							}

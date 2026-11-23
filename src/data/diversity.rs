@@ -449,21 +449,34 @@ impl DiversitySelector {
 		if bucket_sequences.len() <= take_count {
 			return Ok(bucket_sequences.to_vec());
 		}
+		if take_count == 0 {
+			return Ok(Vec::new());
+		}
 
 		// Calculate strengths for all sequences in the bucket
 		let sequences_with_strength =
 			self.calculate_strengths_for_sequences(bucket_sequences, all_sequences, target_type, horizon)?;
 
-		// Sort by strength (strongest first)
+		// Sort by strength (strongest first); rows of equal strength stay in time order
 		let mut sorted_by_strength = sequences_with_strength;
 		sorted_by_strength.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-		// Take the strongest sequences
-		let selected: Vec<usize> = sorted_by_strength
-			.into_iter()
-			.take(take_count)
-			.map(|(idx, _)| idx)
+		// Rows that tie at the cut-off strength are taken evenly over the bucket. Taking the first of them
+		// would give the class only the start of the bucket: a label whose rows all have the same strength
+		// would then train every class on its own stretches of time.
+		let cutoff = sorted_by_strength[take_count - 1].1;
+		let stronger = sorted_by_strength
+			.iter()
+			.take_while(|(_, strength)| *strength > cutoff)
+			.count();
+		let tied: Vec<usize> = sorted_by_strength[stronger..]
+			.iter()
+			.take_while(|(_, strength)| strength.partial_cmp(&cutoff) != Some(std::cmp::Ordering::Less))
+			.map(|(idx, _)| *idx)
 			.collect();
+		let from_tied = take_count - stronger;
+		let mut selected: Vec<usize> = sorted_by_strength[..stronger].iter().map(|(idx, _)| *idx).collect();
+		selected.extend((0..from_tied).map(|position| tied[position * tied.len() / from_tied]));
 
 		log::debug!(
 			"🎯 STRENGTH-BASED SELECTION: Selected {} strongest from {} in bucket for {:?} {}",

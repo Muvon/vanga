@@ -98,6 +98,11 @@ impl MultiTargetLSTMModel {
 				log::debug!("StopLevel target: {} output classes (5-class unified system)", bins);
 				bins
 			}
+			TargetType::Trade => {
+				let classes = crate::config::model::NUM_CLASSES;
+				log::debug!("Trade target: {} output classes", classes);
+				classes
+			}
 			TargetType::Direction => {
 				log::debug!(
 					"Direction target: {} output classes (Dump/Down/Sideways/Up/Pump)",
@@ -136,6 +141,8 @@ impl MultiTargetLSTMModel {
 			TargetType::PriceLevel
 		} else if target_name.starts_with("stop_level_") {
 			TargetType::StopLevel
+		} else if target_name.starts_with("trade_") {
+			TargetType::Trade
 		} else if target_name.starts_with("direction_") {
 			TargetType::Direction
 		} else if target_name.starts_with("volatility_") {
@@ -270,6 +277,7 @@ impl MultiTargetLSTMModel {
 				TargetType::StopLevel => {
 					"bins=5".to_string() // Use unified 5-class system
 				}
+				TargetType::Trade => "classes=5".to_string(),
 				TargetType::Direction => "classes=5".to_string(),
 				TargetType::Volatility => "classes=5".to_string(),
 				TargetType::Sentiment => "classes=5".to_string(),

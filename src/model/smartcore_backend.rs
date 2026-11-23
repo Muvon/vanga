@@ -20,6 +20,9 @@ use smartcore::tree::decision_tree_classifier::DecisionTreeClassifier;
 
 type VotingTree = DecisionTreeClassifier<f64, i32, DenseMatrix<f64>, Vec<i32>>;
 
+pub(crate) const SMARTCORE_META_SUFFIX: &str = ".smartcore.meta";
+pub(crate) const SMARTCORE_MODEL_SUFFIX: &str = ".smartcore.model";
+
 /// Read-only view of a smartcore forest's serde form. smartcore keeps the trees
 /// private and offers no per-class vote counts, so the trees are read back from
 /// the serialized forest; every other field is ignored.
@@ -39,6 +42,67 @@ fn extract_voting_trees(forest_json: &str) -> Result<Vec<VotingTree>> {
 
 fn parse_tree(tree_json: &str) -> Result<VotingTree> {
 	serde_json::from_str(tree_json).map_err(|e| VangaError::model(format!("Failed to read decision tree: {}", e)))
+}
+
+pub(crate) fn tensor_to_class_indices(tensor: &Tensor) -> Result<Array1<f32>> {
+	let shape = tensor.shape();
+
+	let data: Vec<f32> = if shape.dims().len() == 1 {
+		tensor
+			.to_vec1::<f32>()
+			.map_err(|e| VangaError::model(format!("Failed to convert 1D tensor: {}", e)))?
+	} else if shape.dims().len() == 2 && shape.dims()[1] == 1 {
+		tensor
+			.to_vec2::<f32>()
+			.map_err(|e| VangaError::model(format!("Failed to convert 2D tensor: {}", e)))?
+			.into_iter()
+			.flatten()
+			.collect()
+	} else if shape.dims().len() == 2 && shape.dims()[1] > 1 {
+		log::info!("🔄 Converting one-hot encoded targets to class indices");
+		let targets_2d = tensor
+			.to_vec2::<f32>()
+			.map_err(|e| VangaError::model(format!("Failed to convert 2D tensor: {}", e)))?;
+
+		let mut class_indices = Vec::with_capacity(targets_2d.len());
+		for row in targets_2d {
+			let (max_idx, max_val) = row
+				.iter()
+				.enumerate()
+				.max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+				.unwrap();
+
+			if *max_val < 0.5 {
+				log::warn!(
+					"⚠️ Target row {:?} doesn't look like one-hot encoding (max={:.3})",
+					row,
+					max_val
+				);
+			}
+
+			class_indices.push(max_idx as f32);
+		}
+
+		log::info!("✅ Converted {} one-hot targets to class indices", class_indices.len());
+		log::debug!(
+			"🔍 Class distribution: {:?}",
+			class_indices
+				.iter()
+				.fold(std::collections::HashMap::new(), |mut acc, &x| {
+					*acc.entry(x as i32).or_insert(0) += 1;
+					acc
+				})
+		);
+
+		class_indices
+	} else {
+		return Err(VangaError::model(format!(
+			"Cannot convert tensor with shape {:?} to class indices",
+			shape
+		)));
+	};
+
+	Ok(Array1::from_vec(data))
 }
 
 /// SmartCore-based ML model for hybrid LSTM+ML training
@@ -486,7 +550,7 @@ impl SmartCoreRegressor {
 			},
 		};
 
-		let metadata_path = format!("{}.smartcore.meta", path);
+		let metadata_path = format!("{}{}", path, SMARTCORE_META_SUFFIX);
 		let metadata_json = serde_json::to_string_pretty(&metadata)
 			.map_err(|e| VangaError::ModelError(format!("Failed to serialize metadata: {}", e)))?;
 
@@ -495,7 +559,7 @@ impl SmartCoreRegressor {
 
 		// Save the actual trained model using Serde
 		if let Some(ref rf_model) = self.model {
-			let model_path = format!("{}.smartcore.model", path);
+			let model_path = format!("{}{}", path, SMARTCORE_MODEL_SUFFIX);
 			let model_json = serde_json::to_string(rf_model)
 				.map_err(|e| VangaError::ModelError(format!("Failed to serialize RandomForest model: {}", e)))?;
 
@@ -504,7 +568,7 @@ impl SmartCoreRegressor {
 
 			log::debug!("💾 SmartCore RandomForest model saved to: {}", model_path);
 		} else if let Some(ref dt_model) = self.decision_tree {
-			let model_path = format!("{}.smartcore.model", path);
+			let model_path = format!("{}{}", path, SMARTCORE_MODEL_SUFFIX);
 			let model_json = serde_json::to_string(dt_model)
 				.map_err(|e| VangaError::ModelError(format!("Failed to serialize DecisionTree model: {}", e)))?;
 
@@ -520,7 +584,7 @@ impl SmartCoreRegressor {
 	/// Load model from file
 	pub fn load_model(path: &str, device: Device) -> Result<Self> {
 		// Load VANGA-specific metadata
-		let metadata_path = format!("{}.smartcore.meta", path);
+		let metadata_path = format!("{}{}", path, SMARTCORE_META_SUFFIX);
 		let metadata_json = std::fs::read_to_string(&metadata_path)
 			.map_err(|e| VangaError::IoError(format!("Failed to read metadata from {}: {}", metadata_path, e)))?;
 
@@ -533,7 +597,7 @@ impl SmartCoreRegressor {
 		regressor.num_classes = metadata.num_classes;
 
 		// Load the actual trained model using Serde
-		let model_path = format!("{}.smartcore.model", path);
+		let model_path = format!("{}{}", path, SMARTCORE_MODEL_SUFFIX);
 		if std::path::Path::new(&model_path).exists() {
 			let model_json = std::fs::read_to_string(&model_path)
 				.map_err(|e| VangaError::IoError(format!("Failed to read model from {}: {}", model_path, e)))?;
@@ -670,70 +734,7 @@ impl SmartCoreRegressor {
 	/// Convert Candle tensor to ndarray Array1
 	/// CRITICAL: Handles both one-hot encoded targets and class indices for SmartCore compatibility
 	fn tensor_to_ndarray1(&self, tensor: &Tensor) -> Result<Array1<f32>> {
-		let shape = tensor.shape();
-
-		let data: Vec<f32> = if shape.dims().len() == 1 {
-			// 1D tensor - already class indices
-			tensor
-				.to_vec1::<f32>()
-				.map_err(|e| VangaError::model(format!("Failed to convert 1D tensor: {}", e)))?
-		} else if shape.dims().len() == 2 && shape.dims()[1] == 1 {
-			// 2D tensor with single column - flatten
-			tensor
-				.to_vec2::<f32>()
-				.map_err(|e| VangaError::model(format!("Failed to convert 2D tensor: {}", e)))?
-				.into_iter()
-				.flatten()
-				.collect()
-		} else if shape.dims().len() == 2 && shape.dims()[1] > 1 {
-			// 2D tensor with multiple columns - ONE-HOT ENCODED TARGETS
-			// Convert from one-hot to class indices for SmartCore
-			log::info!("🔄 Converting one-hot encoded targets to class indices for SmartCore");
-			let targets_2d = tensor
-				.to_vec2::<f32>()
-				.map_err(|e| VangaError::model(format!("Failed to convert 2D tensor: {}", e)))?;
-
-			let mut class_indices = Vec::new();
-			for row in targets_2d {
-				// Find the index of the maximum value (argmax)
-				let (max_idx, max_val) = row
-					.iter()
-					.enumerate()
-					.max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-					.unwrap();
-
-				// Validate it's actually one-hot (max should be close to 1.0)
-				if *max_val < 0.5 {
-					log::warn!(
-						"⚠️ Target row {:?} doesn't look like one-hot encoding (max={:.3})",
-						row,
-						max_val
-					);
-				}
-
-				class_indices.push(max_idx as f32);
-			}
-
-			log::info!("✅ Converted {} one-hot targets to class indices", class_indices.len());
-			log::debug!(
-				"🔍 Class distribution: {:?}",
-				class_indices
-					.iter()
-					.fold(std::collections::HashMap::new(), |mut acc, &x| {
-						*acc.entry(x as i32).or_insert(0) += 1;
-						acc
-					})
-			);
-
-			class_indices
-		} else {
-			return Err(VangaError::model(format!(
-				"Cannot convert tensor with shape {:?} to 1D array",
-				shape
-			)));
-		};
-
-		Ok(Array1::from_vec(data))
+		tensor_to_class_indices(tensor)
 	}
 
 	/// Determine number of classes from target tensor shape

@@ -398,6 +398,7 @@ impl Predictor {
 				let params_exist = match target_type {
 					"price_levels" | "price_level" => calibrated_params.get_price_levels(horizon).is_some(),
 					"stop_levels" | "stop_level" => calibrated_params.get_stop_levels(horizon).is_some(),
+					"trade" => calibrated_params.get_trade(horizon).is_some(),
 					"direction" => calibrated_params.get_direction(horizon).is_some(),
 					"volatility" => calibrated_params.get_volatility(horizon).is_some(),
 					"sentiment" => calibrated_params.get_sentiment(horizon).is_some(),
