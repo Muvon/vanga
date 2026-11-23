@@ -116,6 +116,15 @@ fn anchor_time(sequence_index: (usize, usize), row_timestamps: &[i64]) -> i64 {
 	row_timestamps[sequence_index.1 - 1]
 }
 
+fn first_validation_anchor(window: &crate::data::TrainingWindow, row_timestamps: &[i64]) -> Option<i64> {
+	window
+		.val_data
+		.sequence_indices
+		.iter()
+		.map(|index| anchor_time(*index, row_timestamps))
+		.min()
+}
+
 /// Rows and anchor times of another symbol's training sequences whose label and validation gap end before this
 /// symbol's first validation anchor: the purge this symbol's own training rows get, so no pooled hour reaches
 /// into the validation period and the market move of those hours cannot leak into the blend fit.
@@ -138,6 +147,99 @@ pub(super) fn pool_rows_before_validation(
 		)));
 	}
 	Ok(kept)
+}
+
+fn first_validation_anchor_of_last_window(
+	target_windows: &crate::data::TargetSpecificWindows,
+	horizon: &str,
+) -> Result<i64> {
+	let window = target_windows
+		.windows_by_target
+		.get(&(TargetType::Trade, horizon.to_string()))
+		.and_then(|windows| windows.last())
+		.ok_or_else(|| VangaError::data(format!("Missing last trade training window for {horizon}")))?;
+	first_validation_anchor(window, &target_windows.row_timestamps)
+		.ok_or_else(|| VangaError::data(format!("Last trade training window has no validation anchors for {horizon}")))
+}
+
+async fn fit_trade_take_cuts(
+	model: &mut MultiTargetLSTMModel,
+	target_windows: &crate::data::TargetSpecificWindows,
+	config: &TrainingConfig,
+) -> Result<()> {
+	let trade_horizons: BTreeSet<String> = model
+		.get_target_names()
+		.iter()
+		.filter_map(|name| name.strip_prefix("trade_").map(str::to_string))
+		.collect();
+	if trade_horizons.is_empty() {
+		return Ok(());
+	}
+
+	let mut calibrated = model
+		.get_calibrated_parameters()
+		.ok_or_else(|| VangaError::model("Model missing calibrated parameters for trade take cuts"))?
+		.clone();
+	let mut data_paths = Vec::with_capacity(1 + config.model.xgboost.pool_data.len());
+	data_paths.push(config.data_path.clone());
+	data_paths.extend(config.model.xgboost.pool_data.iter().cloned());
+
+	for horizon in trade_horizons {
+		let take_share = config.targets.trade_definition.take_share;
+		let validation_anchor = first_validation_anchor_of_last_window(target_windows, &horizon)?;
+		let holdout_from = chrono::DateTime::from_timestamp(validation_anchor, 0)
+			.ok_or_else(|| VangaError::data(format!("Invalid validation anchor timestamp {validation_anchor}")))?
+			.to_rfc3339();
+		let head_name = format!("trade_{horizon}");
+		let mut long_scores = Vec::new();
+		let mut short_scores = Vec::new();
+		for data_path in &data_paths {
+			let mut scores = crate::api::evaluator::score_holdout_rows(
+				model,
+				config,
+				data_path,
+				&holdout_from,
+				vec![horizon.clone()],
+				&config.symbol,
+			)
+			.await?;
+			let rows = scores.heads.remove(&head_name).ok_or_else(|| {
+				VangaError::model(format!(
+					"Trade take scoring did not return {head_name} for {}",
+					data_path.display()
+				))
+			})?;
+			long_scores.extend(
+				rows.iter()
+					.map(|row| row.probs[crate::targets::trade::LONG_WIN_CLASS as usize]),
+			);
+			short_scores.extend(
+				rows.iter()
+					.map(|row| row.probs[crate::targets::trade::SHORT_WIN_CLASS as usize]),
+			);
+		}
+
+		let long_cut = crate::api::evaluator::trade_take_quantile(&long_scores, take_share)?;
+		let short_cut = crate::api::evaluator::trade_take_quantile(&short_scores, take_share)?;
+		let row_count = long_scores.len();
+		let params = calibrated
+			.trade
+			.get_mut(&horizon)
+			.ok_or_else(|| VangaError::model(format!("Missing saved trade parameters for {horizon}")))?;
+		params.definition.take_share = take_share;
+		params.take_cut = Some(crate::targets::calibration::TradeTakeCut {
+			long_cut,
+			short_cut,
+			row_count,
+		});
+		log::info!(
+			"Trade take cut {horizon}: rows={row_count}, files={}, long_cut={long_cut:.6}, short_cut={short_cut:.6}",
+			data_paths.len()
+		);
+	}
+
+	model.set_calibrated_parameters(calibrated);
+	Ok(())
 }
 
 fn concatenate_forest_pools(pools: &[ForestPool]) -> Result<ForestPool> {
@@ -625,12 +727,7 @@ impl ModelTrainer {
 				let feature_count = pool_window.train_data.sequences.shape()[2];
 
 				for (window_index, own_window) in own_windows.iter().enumerate() {
-					let first_validation_anchor = own_window
-						.val_data
-						.sequence_indices
-						.iter()
-						.map(|index| anchor_time(*index, &target_windows.row_timestamps))
-						.min()
+					let first_validation_anchor = first_validation_anchor(own_window, &target_windows.row_timestamps)
 						.ok_or_else(|| {
 							VangaError::DataError(format!(
 								"Forest pooling needs validation sequences for {} window {}",
@@ -1271,11 +1368,12 @@ impl ModelTrainer {
 
 		// Set complete training config on model before saving
 		final_model.set_feature_names(target_windows.feature_names.clone())?;
-		final_model.set_training_config(final_config);
+		final_model.set_training_config(final_config.clone());
 
 		// CRITICAL: Set calibrated target parameters for consistent prediction reconstruction
 		final_model.set_calibrated_parameters(calibrated_params);
 		log::info!("✅ Calibrated target parameters stored with model for consistent prediction reconstruction");
+		fit_trade_take_cuts(&mut final_model, &target_windows, &final_config).await?;
 
 		// Enable final test evaluation with target-specific balanced test data
 		// Each target now has its own balanced test split for proper evaluation
@@ -2000,6 +2098,7 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 	model.train_xgboost_only(target_data_vec, &config).await?;
 
 	log::info!("✅ XGBoost training completed successfully");
+	fit_trade_take_cuts(&mut model, &target_windows, &config).await?;
 
 	// Save the updated model with XGBoost components
 	let model_path = crate::utils::model_path::get_model_path(&config.symbol);

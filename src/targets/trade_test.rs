@@ -15,6 +15,7 @@ fn definition() -> TradeDefinition {
 	TradeDefinition {
 		reward_to_risk: REWARD_TO_RISK,
 		stop_moves: 1.0,
+		..Default::default()
 	}
 }
 

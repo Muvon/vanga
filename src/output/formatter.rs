@@ -605,7 +605,7 @@ impl OutputFormatter {
 					probabilities,
 					anchor,
 					stop_distance,
-					&params.definition,
+					params,
 				)?);
 			}
 

@@ -272,6 +272,7 @@ fn a_horizon_with_only_a_trade_label_gets_no_columns() {
 		TradeParams {
 			definition: Default::default(),
 			horizon_bars: HORIZON_BARS,
+			take_cut: None,
 		},
 	);
 	let df = boundary_columns(&bars(1.0), &calibrated).unwrap();

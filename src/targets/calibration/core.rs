@@ -773,6 +773,7 @@ impl ParameterCalibrator {
 					TradeParams {
 						definition: self.trade_definition,
 						horizon_bars: crate::utils::parser::parse_horizon_to_steps(horizon, timeframe_minutes)?,
+						take_cut: None,
 					},
 				);
 			}

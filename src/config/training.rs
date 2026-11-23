@@ -2034,12 +2034,14 @@ pub struct StopLevelDefinition {
 
 pub const DEFAULT_TRADE_REWARD_TO_RISK: f64 = 3.0;
 pub const DEFAULT_TRADE_STOP_MOVES: f64 = 1.0 / 3.0;
+pub const DEFAULT_TRADE_TAKE_SHARE: f64 = 0.02;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TradeDefinition {
 	pub reward_to_risk: f64,
 	pub stop_moves: f64,
+	pub take_share: f64,
 }
 
 impl Default for TradeDefinition {
@@ -2047,6 +2049,7 @@ impl Default for TradeDefinition {
 		Self {
 			reward_to_risk: DEFAULT_TRADE_REWARD_TO_RISK,
 			stop_moves: DEFAULT_TRADE_STOP_MOVES,
+			take_share: DEFAULT_TRADE_TAKE_SHARE,
 		}
 	}
 }
@@ -2063,6 +2066,12 @@ impl TradeDefinition {
 			return Err(VangaError::ConfigError(format!(
 				"trade stop_moves must be finite and positive, got: {}",
 				self.stop_moves
+			)));
+		}
+		if !self.take_share.is_finite() || self.take_share <= 0.0 || self.take_share >= 1.0 {
+			return Err(VangaError::ConfigError(format!(
+				"trade take_share must be finite and strictly between 0 and 1, got: {}",
+				self.take_share
 			)));
 		}
 		Ok(())

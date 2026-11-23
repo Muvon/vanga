@@ -26,6 +26,6 @@ pub use multi_target_parser::{DirectionOutput, MultiTargetParser, ParsedOutput};
 pub use post_processor::PostProcessor;
 pub use prediction_types::{
 	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, SentimentPrediction, TradePrediction,
-	TradePrices, VolatilityPrediction, VolumePrediction,
+	TradePrices, TradeTake, VolatilityPrediction, VolumePrediction,
 };
 pub use sequence_statistics::SequenceStatistics;

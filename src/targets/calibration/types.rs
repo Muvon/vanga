@@ -136,11 +136,19 @@ impl CalibratedParameters {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TradeTakeCut {
+	pub long_cut: f64,
+	pub short_cut: f64,
+	pub row_count: usize,
+}
+
 /// Saved inside the binary model record, whose format cannot hold flattened fields.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TradeParams {
 	pub definition: TradeDefinition,
 	pub horizon_bars: usize,
+	pub take_cut: Option<TradeTakeCut>,
 }
 
 /// Direction target parameters

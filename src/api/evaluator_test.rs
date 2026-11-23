@@ -126,6 +126,28 @@ fn fractional_and_iso_splits_are_exact() {
 }
 
 #[test]
+fn trade_take_quantile_interpolates_and_requires_enough_rows() {
+	let scores = [1.0, 0.0, 0.6, 0.2];
+	assert_abs_diff_eq!(trade_take_quantile(&scores, 0.25).unwrap(), 0.7, epsilon = 1e-14);
+	let error = trade_take_quantile(&scores[..3], 0.25).unwrap_err();
+	assert!(error.to_string().contains("at least 4 scored rows"));
+}
+
+#[test]
+fn evaluator_trade_block_includes_saved_take_cuts_only_when_present() {
+	let mut metrics = compute_metrics(vec![row(4, 4, 0.8, 0.7)], false).unwrap();
+	let without = serde_json::to_value(&metrics).unwrap();
+	assert!(without.get("take_cut_long").is_none());
+	assert!(without.get("take_cut_short").is_none());
+
+	metrics.take_cut_long = Some(0.61);
+	metrics.take_cut_short = Some(0.57);
+	let with = serde_json::to_value(metrics).unwrap();
+	assert_eq!(with["take_cut_long"], 0.61);
+	assert_eq!(with["take_cut_short"], 0.57);
+}
+
+#[test]
 fn sha1_matches_known_vectors_including_multiblock_padding() {
 	assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
 	assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");

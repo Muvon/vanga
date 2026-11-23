@@ -8,5 +8,5 @@
 pub use super::metadata::{ConfidenceScore, DataQuality, PredictionMetadata};
 pub use super::prediction_types::{
 	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, SentimentPrediction, TradePrediction,
-	TradePrices, VolatilityPrediction, VolumePrediction,
+	TradePrices, TradeTake, VolatilityPrediction, VolumePrediction,
 };

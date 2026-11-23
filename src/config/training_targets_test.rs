@@ -1,5 +1,7 @@
 use crate::config::model::XGBoostConfig;
-use crate::config::training::{TradeDefinition, TargetsConfig, TrainingConfig};
+use crate::config::training::{
+	TradeDefinition, TargetsConfig, TrainingConfig, DEFAULT_TRADE_TAKE_SHARE,
+};
 use std::io::Write;
 
 fn targets_with_only_stop_level() -> TargetsConfig {
@@ -88,9 +90,27 @@ fn invalid_trade_definition_values_are_rejected() {
 	for trade in [
 		"{ reward_to_risk = 0.0, stop_moves = 0.25 }",
 		"{ reward_to_risk = 2.5, stop_moves = nan }",
+		"{ reward_to_risk = 2.5, stop_moves = 0.25, take_share = 0.0 }",
+		"{ reward_to_risk = 2.5, stop_moves = 0.25, take_share = 1.0 }",
+		"{ reward_to_risk = 2.5, stop_moves = 0.25, take_share = nan }",
 	] {
 		assert!(toml::from_str::<TargetsConfig>(&targets_toml(trade)).is_err());
 	}
+}
+
+#[test]
+fn trade_take_share_defaults_when_omitted() {
+	let targets: TargetsConfig = toml::from_str(&targets_toml(
+		"{ reward_to_risk = 3.0, stop_moves = 0.3333, take_share = 0.02 }",
+	))
+	.unwrap();
+	let defaulted: TargetsConfig = toml::from_str(&targets_toml(
+		"{ reward_to_risk = 3.0, stop_moves = 0.3333 }",
+	))
+	.unwrap();
+
+	assert_eq!(targets.trade_definition.take_share, 0.02);
+	assert_eq!(defaulted.trade_definition.take_share, DEFAULT_TRADE_TAKE_SHARE);
 }
 
 #[test]
