@@ -1519,18 +1519,22 @@ fn add_crypto_specific_indicators(mut df: DataFrame, _open: &[f64], high: &[f64]
         price_acceleration[i] = price_velocity[i] - price_velocity[i - 1];
     }
 
-    // VWAP (Volume Weighted Average Price)
-    let mut vwap = vec![0.0; close.len()];
-    let mut cumulative_volume = 0.0;
-    let mut cumulative_pv = 0.0;
+    // VWAP over the statistics window (`features.stats_window_bars`), the current bar included.
+    // Every window is summed on its own and the value is empty until the window is full, so it never
+    // depends on where the input file starts: prediction on a short input sees what training saw.
+    let mut vwap = vec![f64::NAN; close.len()];
 
-    for i in 0..close.len() {
-        let typical_price = (high[i] + low[i] + close[i]) / 3.0;
-        cumulative_pv += typical_price * volume[i];
-        cumulative_volume += volume[i];
+    for i in (stats_window_bars - 1)..close.len() {
+        let mut window_volume = 0.0;
+        let mut window_pv = 0.0;
 
-        if cumulative_volume > 0.0 {
-            vwap[i] = cumulative_pv / cumulative_volume;
+        for j in (i + 1 - stats_window_bars)..=i {
+            window_pv += (high[j] + low[j] + close[j]) / 3.0 * volume[j];
+            window_volume += volume[j];
+        }
+
+        if window_volume > 0.0 {
+            vwap[i] = window_pv / window_volume;
         }
     }
 
@@ -1544,7 +1548,7 @@ fn add_crypto_specific_indicators(mut df: DataFrame, _open: &[f64], high: &[f64]
 
     df = df.with_column(Series::new("price_velocity", price_velocity))?;
     df = df.with_column(Series::new("price_acceleration", price_acceleration))?;
-    df = df.with_column(Series::new("vwap", vwap))?;
+    df = df.with_column(Series::new("vwap_stats_window", vwap))?;
     df = df.with_column(Series::new("vwap_deviation", vwap_deviation))?;
 
     Ok(df)
@@ -1688,7 +1692,7 @@ let feature_columns: Vec<String> = vec![
     "keltner_upper", "keltner_middle", "keltner_lower",
 
     // Crypto-specific
-    "price_velocity", "price_acceleration", "vwap", "vwap_deviation",
+    "price_velocity", "price_acceleration", "vwap_stats_window", "vwap_deviation",
 ];
 ```
 

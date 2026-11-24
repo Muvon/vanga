@@ -33,13 +33,8 @@ fn future(high: f64, low: f64) -> Vec<MarketDataRow> {
 }
 
 fn classify(high: f64, low: f64) -> (i32, f64) {
-	crate::targets::trade::classify_trade_with_distance(
-		ANCHOR,
-		STOP_DISTANCE,
-		&future(high, low),
-		&definition(),
-	)
-	.unwrap()
+	crate::targets::trade::classify_trade_with_distance(ANCHOR, STOP_DISTANCE, &future(high, low), &definition())
+		.unwrap()
 }
 
 #[test]

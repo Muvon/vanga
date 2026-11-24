@@ -57,11 +57,7 @@ pub(crate) fn classify_trade_with_distance(
 		return Err(VangaError::data("Trade classification requires future bars"));
 	}
 	if future.iter().any(|bar| {
-		!bar.high.is_finite()
-			|| !bar.low.is_finite()
-			|| bar.high <= 0.0
-			|| bar.low <= 0.0
-			|| bar.high < bar.low
+		!bar.high.is_finite() || !bar.low.is_finite() || bar.high <= 0.0 || bar.low <= 0.0 || bar.high < bar.low
 	}) {
 		return Err(VangaError::data(
 			"Trade labels require finite, positive future highs and lows with high >= low",
@@ -134,9 +130,9 @@ pub fn generate_trade_targets(
 	let mut strengths = HashMap::new();
 
 	for horizon in horizons {
-		let params = params_by_horizon.get(horizon).ok_or_else(|| {
-			VangaError::config(format!("No saved trade parameters found for horizon: {horizon}"))
-		})?;
+		let params = params_by_horizon
+			.get(horizon)
+			.ok_or_else(|| VangaError::config(format!("No saved trade parameters found for horizon: {horizon}")))?;
 		params.definition.validate()?;
 		let horizon_bars = params.horizon_bars;
 		let mut horizon_targets = vec![-1; sequence_indices.len()];
@@ -154,9 +150,7 @@ pub fn generate_trade_targets(
 			}
 			let sequence = &ohlcv_data[sequence_start..sequence_end];
 			let future = &ohlcv_data[sequence_end..future_end];
-			if let Some((class, strength)) =
-				classify_trade(sequence, future, horizon_bars, &params.definition)?
-			{
+			if let Some((class, strength)) = classify_trade(sequence, future, horizon_bars, &params.definition)? {
 				horizon_targets[position] = class;
 				horizon_strengths[position] = strength;
 			}

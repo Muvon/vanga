@@ -37,8 +37,8 @@ impl OutputSegments {
 	pub fn new() -> Self {
 		// Preserve the existing six-head layout when callers do not supply target names.
 		Self {
-			price_levels: Some((0, NUM_CLASSES)),                 // 0-4
-			stop_levels: Some((NUM_CLASSES, NUM_CLASSES * 2)),    // 5-9
+			price_levels: Some((0, NUM_CLASSES)),              // 0-4
+			stop_levels: Some((NUM_CLASSES, NUM_CLASSES * 2)), // 5-9
 			trade: None,
 			direction: Some((NUM_CLASSES * 2, NUM_CLASSES * 3)),  // 10-14
 			volatility: Some((NUM_CLASSES * 3, NUM_CLASSES * 4)), // 15-19
@@ -164,7 +164,7 @@ impl MultiTargetParser {
 	/// Parser configured to only parse the specified targets
 	pub fn with_target_names(target_names: &[String]) -> Self {
 		let segments = OutputSegments::from_target_names(target_names);
-		log::info!(
+		log::debug!(
 			"🎯 Created MultiTargetParser for {} trained targets: {:?}",
 			target_names.len(),
 			target_names

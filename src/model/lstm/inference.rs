@@ -479,7 +479,7 @@ impl LSTMModel {
 	}
 
 	pub async fn predict(&self, sequences: &Array3<f64>) -> Result<Array2<f64>> {
-		log::info!("Making predictions with LSTM model");
+		log::debug!("Making predictions with LSTM model");
 
 		// Check if network is trained - SAME logic as original
 		if !self.trained {
@@ -585,12 +585,12 @@ impl LSTMModel {
 
 		// Hybrid Prediction: Use XGBoost if available, otherwise pure LSTM
 		let predictions_tensor = if let Some(xgb_model) = &self.xgboost_model {
-			log::info!("🔄 Using hybrid LSTM+XGBoost prediction (as per paper)");
+			log::debug!("🔄 Using hybrid LSTM+XGBoost prediction (as per paper)");
 
 			// Extract LSTM features (hidden state z)
 			// Equation (8): z = h_n ∈ ℝ^k
 			let lstm_features = self.extract_lstm_features(&input_tensor)?;
-			log::info!(
+			log::debug!(
 				"📊 [LSTM] Extracted latent vector z = h_n with shape {:?}",
 				lstm_features.shape()
 			);
@@ -599,9 +599,9 @@ impl LSTMModel {
 
 			// XGBoost prediction: ŷ = f(z)
 			// Equation (9): ŷ = f(z) = Σ f_m(z)
-			log::info!("🎯 [XGBoost] Computing predictions ŷ = f(z) from LSTM features");
+			log::debug!("🎯 [XGBoost] Computing predictions ŷ = f(z) from LSTM features");
 			let xgb_predictions = xgb_model.predict(&lstm_features)?;
-			log::info!(
+			log::debug!(
 				"📊 [XGBoost] Final predictions ŷ with shape {:?}",
 				xgb_predictions.shape()
 			);
@@ -1173,7 +1173,7 @@ impl LSTMModel {
 		let xgb_scaled = xgb_predictions.mul(&xgb_weight_tensor)?;
 		let combined = lstm_scaled.add(&xgb_scaled)?;
 
-		log::info!(
+		log::debug!(
 			"🎯 Blended predictions: {:.0}% LSTM + {:.0}% XGBoost (improves stability)",
 			lstm_weight * 100.0,
 			xgb_weight * 100.0

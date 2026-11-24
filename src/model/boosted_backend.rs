@@ -145,9 +145,7 @@ impl BoostedTrees {
 				.set_seed(self.seed)
 				.set_parallel(true)
 				.set_evaluation_metric(has_evaluation_data.then_some(Metric::LogLoss))
-				.set_early_stopping_rounds(
-					has_evaluation_data.then_some(self.config.boosted.early_stopping_rounds),
-				);
+				.set_early_stopping_rounds(has_evaluation_data.then_some(self.config.boosted.early_stopping_rounds));
 			let training_matrix = Matrix::new(&training.values, training.rows, training.cols);
 			booster
 				.fit_unweighted(&training_matrix, &binary_labels, evaluation_data)
@@ -161,7 +159,9 @@ impl BoostedTrees {
 
 	pub fn predict(&self, features: &Tensor) -> Result<Tensor> {
 		if !self.is_trained() {
-			return Err(VangaError::model("No trained boosted tree model available for prediction"));
+			return Err(VangaError::model(
+				"No trained boosted tree model available for prediction",
+			));
 		}
 
 		let data = matrix_data(features)?;
@@ -268,7 +268,8 @@ impl BoostedTrees {
 		if model_dumps.len() != NUM_CLASSES {
 			return Err(VangaError::model(format!(
 				"Boosted tree model file has {} classes, expected {}",
-				model_dumps.len(), NUM_CLASSES
+				model_dumps.len(),
+				NUM_CLASSES
 			)));
 		}
 		let boosters = model_dumps

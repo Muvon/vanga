@@ -158,8 +158,11 @@ fn first_validation_anchor_of_last_window(
 		.get(&(TargetType::Trade, horizon.to_string()))
 		.and_then(|windows| windows.last())
 		.ok_or_else(|| VangaError::data(format!("Missing last trade training window for {horizon}")))?;
-	first_validation_anchor(window, &target_windows.row_timestamps)
-		.ok_or_else(|| VangaError::data(format!("Last trade training window has no validation anchors for {horizon}")))
+	first_validation_anchor(window, &target_windows.row_timestamps).ok_or_else(|| {
+		VangaError::data(format!(
+			"Last trade training window has no validation anchors for {horizon}"
+		))
+	})
 }
 
 async fn fit_trade_take_cuts(
@@ -729,12 +732,12 @@ impl ModelTrainer {
 				for (window_index, own_window) in own_windows.iter().enumerate() {
 					let first_validation_anchor = first_validation_anchor(own_window, &target_windows.row_timestamps)
 						.ok_or_else(|| {
-							VangaError::DataError(format!(
-								"Forest pooling needs validation sequences for {} window {}",
-								target_name,
-								window_index + 1
-							))
-						})?;
+						VangaError::DataError(format!(
+							"Forest pooling needs validation sequences for {} window {}",
+							target_name,
+							window_index + 1
+						))
+					})?;
 					let kept = pool_rows_before_validation(
 						&pool_window.train_data.sequence_indices,
 						&pool_windows.row_timestamps,

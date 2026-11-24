@@ -153,7 +153,7 @@ impl OutputFormatter {
 	/// This reconfigures the parser to only parse the specified targets, preventing
 	/// "out of bounds" errors when predicting with models trained on subset of targets.
 	pub fn with_target_names(mut self, target_names: &[String]) -> Self {
-		log::info!(
+		log::debug!(
 			"🎯 Configuring OutputFormatter for {} trained targets: {:?}",
 			target_names.len(),
 			target_names
@@ -581,10 +581,7 @@ impl OutputFormatter {
 					.as_ref()
 					.and_then(|params| params.get_trade(horizon))
 					.ok_or_else(|| {
-						VangaError::ConfigError(format!(
-							"No saved trade parameters found for horizon: {}",
-							horizon
-						))
+						VangaError::ConfigError(format!("No saved trade parameters found for horizon: {}", horizon))
 					})?;
 				let sequence = self.sequence_ohlcv.as_deref().ok_or_else(|| {
 					VangaError::PredictionError("OHLCV sequence data not available for trade output".to_string())
@@ -601,12 +598,7 @@ impl OutputFormatter {
 						values.len()
 					))
 				})?;
-				result = result.with_trade(TradePrediction::new(
-					probabilities,
-					anchor,
-					stop_distance,
-					params,
-				)?);
+				result = result.with_trade(TradePrediction::new(probabilities, anchor, stop_distance, params)?);
 			}
 
 			if let Some(direction_output) = parsed_output.direction {
@@ -892,7 +884,7 @@ impl OutputFormatter {
 
 				if basic_confidence >= self.min_confidence {
 					result = result.with_confidence(basic_confidence);
-					log::info!(
+					log::debug!(
 						"ℹ️ Including prediction without complete targets for horizon {} (confidence: {:.2}%)",
 						horizon,
 						basic_confidence * 100.0

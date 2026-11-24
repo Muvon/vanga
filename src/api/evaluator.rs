@@ -921,9 +921,9 @@ pub(crate) async fn score_holdout_rows(
 					.ok_or_else(|| VangaError::model("Empty probabilities"))?;
 				let action = action_prices.for_head(*kind, pred_bin)?;
 				let stop_distance = if *kind == TargetType::Trade {
-					let params = calibrated.get_trade(horizon).ok_or_else(|| {
-						VangaError::model(format!("Missing saved trade parameters for {horizon}"))
-					})?;
+					let params = calibrated
+						.get_trade(horizon)
+						.ok_or_else(|| VangaError::model(format!("Missing saved trade parameters for {horizon}")))?;
 					Some(
 						crate::targets::trade::trade_anchor_stop_distance(
 							&processed_ohlcv[start..end],
@@ -1013,8 +1013,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	// hybrid artifacts instead of quietly scoring a different model.
 	for (i, head) in model.models.iter().enumerate() {
 		let hybrid_base = format!("{}_{}", base.display(), i);
-		if (saved.model.xgboost.enabled
-			|| crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_base))
+		if (saved.model.xgboost.enabled || crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_base))
 			&& (!crate::model::xgboost::XGBoostRegressor::model_files_exist(&hybrid_base)
 				|| head.xgboost_model.as_ref().is_none_or(|rf| !rf.is_trained()))
 		{

@@ -128,7 +128,11 @@ fn saving_one_tree_model_removes_the_other_model_files() -> Result<()> {
 	let (boosted, _, _) = trained_regressor()?;
 	let directory = tempdir().expect("temp dir");
 
-	let forest_then_boosted = directory.path().join("forest_then_boosted").to_string_lossy().to_string();
+	let forest_then_boosted = directory
+		.path()
+		.join("forest_then_boosted")
+		.to_string_lossy()
+		.to_string();
 	forest.save_model(&forest_then_boosted)?;
 	boosted.save_model(&forest_then_boosted)?;
 	assert!(!artifact_exists(&forest_then_boosted, SMARTCORE_META_SUFFIX));
@@ -139,7 +143,11 @@ fn saving_one_tree_model_removes_the_other_model_files() -> Result<()> {
 		.get_backend()
 		.is_none());
 
-	let boosted_then_forest = directory.path().join("boosted_then_forest").to_string_lossy().to_string();
+	let boosted_then_forest = directory
+		.path()
+		.join("boosted_then_forest")
+		.to_string_lossy()
+		.to_string();
 	boosted.save_model(&boosted_then_forest)?;
 	forest.save_model(&boosted_then_forest)?;
 	assert!(!artifact_exists(&boosted_then_forest, BOOSTED_META_SUFFIX));

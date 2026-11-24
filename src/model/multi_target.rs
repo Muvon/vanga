@@ -579,7 +579,7 @@ impl MultiTargetLSTMModel {
 
 	/// Make predictions using all trained models (memory-optimized)
 	pub async fn predict(&self, sequences: &Array3<f64>) -> Result<Array2<f64>> {
-		log::info!(
+		log::debug!(
 			"Making multi-target predictions for {} sequences using {} models",
 			sequences.shape()[0],
 			self.models.len()
@@ -594,7 +594,7 @@ impl MultiTargetLSTMModel {
 		for (i, model) in self.models.iter().enumerate() {
 			let target_name = &self.target_names[i];
 			let has_xgboost = model.xgboost_model.is_some();
-			log::info!(
+			log::debug!(
 				"🎯 Processing model {}/{}: {} (XGBoost: {})",
 				i + 1,
 				self.num_targets,
@@ -646,7 +646,7 @@ impl MultiTargetLSTMModel {
 			}
 		}
 
-		log::info!(
+		log::debug!(
 			"✅ Multi-target predictions completed: {} predictions for {} targets",
 			batch_size,
 			self.num_targets

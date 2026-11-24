@@ -8,9 +8,7 @@
 
 use crate::config::model::XGBoostConfig;
 use crate::model::boosted_backend::{BoostedTrees, BOOSTED_META_SUFFIX, BOOSTED_MODEL_SUFFIX};
-use crate::model::smartcore_backend::{
-	SmartCoreRegressor, SMARTCORE_META_SUFFIX, SMARTCORE_MODEL_SUFFIX,
-};
+use crate::model::smartcore_backend::{SmartCoreRegressor, SMARTCORE_META_SUFFIX, SMARTCORE_MODEL_SUFFIX};
 use crate::utils::error::{Result, VangaError};
 
 use candle_core::{Device, Tensor};

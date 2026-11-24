@@ -158,7 +158,10 @@ impl TradePrediction {
 				"Trade output requires a finite positive current price and stop distance".to_string(),
 			));
 		}
-		if probabilities.iter().any(|probability| !probability.is_finite() || *probability < 0.0) {
+		if probabilities
+			.iter()
+			.any(|probability| !probability.is_finite() || *probability < 0.0)
+		{
 			return Err(crate::utils::error::VangaError::PredictionError(
 				"Trade output probabilities must be finite and non-negative".to_string(),
 			));

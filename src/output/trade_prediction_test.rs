@@ -50,7 +50,10 @@ fn trade_output_uses_anchor_and_fractional_stop_distance_for_prices() {
 	let prediction = TradePrediction::new(probabilities, ANCHOR, STOP_DISTANCE, &params).unwrap();
 
 	assert_eq!(prediction.probabilities, probabilities);
-	assert_eq!(prediction.short_win_probability, probabilities[SHORT_WIN_CLASS as usize]);
+	assert_eq!(
+		prediction.short_win_probability,
+		probabilities[SHORT_WIN_CLASS as usize]
+	);
 	assert_eq!(prediction.long_win_probability, probabilities[LONG_WIN_CLASS as usize]);
 	assert_eq!(prediction.reward_to_risk, params.definition.reward_to_risk);
 	assert_eq!(prediction.take, None);

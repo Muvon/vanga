@@ -2118,10 +2118,7 @@ enum StopLevelSetting {
 enum TradeSetting {
 	Enabled(bool),
 	Definition {
-		#[serde(
-			default = "trade_enabled_by_default",
-			skip_serializing_if = "price_level_is_enabled"
-		)]
+		#[serde(default = "trade_enabled_by_default", skip_serializing_if = "price_level_is_enabled")]
 		enabled: bool,
 		#[serde(flatten)]
 		definition: TradeDefinition,
