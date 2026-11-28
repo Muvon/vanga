@@ -320,12 +320,13 @@ pub struct XGBoostConfig {
 	/// Enable/disable SmartCore hybrid mode
 	pub enabled: bool,
 
-	/// Training files of other symbols. Each head's forest also trains on their balanced training sequences, each
-	/// labelled with that symbol's own calibrated parameters: the inputs are relative to each sequence, so they mean
-	/// the same on every symbol, and the forest gets several times the rows. The LSTM, the blend fit and validation
-	/// stay on this symbol. Empty: off.
+	/// Other symbols whose rows the forest also trains on. Each one's training file is `<SYMBOL>.csv` in the
+	/// directory of this symbol's own data file. Each head's forest also trains on their balanced training
+	/// sequences, each labelled with that symbol's own calibrated parameters: the inputs are relative to each
+	/// sequence, so they mean the same on every symbol, and the forest gets several times the rows. The LSTM, the
+	/// blend fit and validation stay on this symbol. Empty: off.
 	#[serde(default)]
-	pub pool_data: Vec<std::path::PathBuf>,
+	pub pool_symbols: Vec<String>,
 
 	/// Thin the forest's training rows by age, choosing the half-life per model on that model's validation
 	/// rows. Equal weights remain when no half-life scores better. The LSTM is unchanged.
@@ -816,7 +817,7 @@ impl Default for XGBoostConfig {
 	fn default() -> Self {
 		Self {
 			enabled: false, // Disabled by default like attention
-			pool_data: Vec::new(),
+			pool_symbols: Vec::new(),
 			fit_recency: false,
 			feature_dim: 64,                                // k=64 as per paper
 			n_estimators: 100,                              // Number of trees in Random Forest

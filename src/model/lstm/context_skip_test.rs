@@ -107,6 +107,36 @@ fn tree_model_reads_the_last_input_step_with_context() {
 }
 
 #[test]
+fn tree_model_reads_only_unscaled_columns_with_window_summaries() {
+	let mut model = build_model(LSTMArchitecture::MultiLSTM { layers: 1 }, &CONTEXT_INDICES);
+	let tree_indices = vec![1, 2, 3];
+	model.set_tree_input_indices(tree_indices.clone()).unwrap();
+	assert_eq!(model.tree_feature_size(), tree_indices.len());
+	let input = distinct_input();
+	let tree_rows = rows(&model.extract_lstm_features(&input).unwrap());
+	let raw = input.to_vec3::<f32>().unwrap();
+	for (batch, row) in tree_rows.iter().enumerate() {
+		let last_step = &raw[batch][SEQUENCE_LENGTH - 1];
+		assert_eq!(
+			row,
+			&tree_indices.iter().map(|&index| last_step[index]).collect::<Vec<_>>()
+		);
+	}
+}
+
+#[test]
+fn tree_columns_are_set_on_a_model_whose_trees_are_not_trained_yet() {
+	let mut config = model_config(LSTMArchitecture::MultiLSTM { layers: 1 });
+	config.xgboost.enabled = true;
+	let mut model = LSTMModel::from_model_config_with_seed(&config, INPUT_SIZE, 5, Some(7), Some(Device::Cpu)).unwrap();
+	assert!(model.xgboost_model.is_some());
+	model.set_tree_input_indices(vec![1, 2, 3]).unwrap();
+	assert_eq!(model.tree_feature_size(), 3);
+	assert!(model.set_tree_input_indices(vec![INPUT_SIZE]).is_err());
+	assert!(model.set_tree_input_indices(vec![1, 1]).is_err());
+}
+
+#[test]
 fn tree_model_reads_the_recurrent_state_without_context() {
 	let model = build_model(LSTMArchitecture::MultiLSTM { layers: 1 }, &[]);
 	assert_eq!(model.tree_feature_size(), HIDDEN_SIZE);
@@ -133,7 +163,7 @@ fn multi_target_save_load_keeps_context_path() {
 		None,
 	)
 	.unwrap();
-	let names: Vec<String> = ["close", "ctx_hour_sin", "rsi", "ctx_volatility"]
+	let names: Vec<String> = ["close", "ctx_hour_sin", "win_ret_1", "ctx_volatility"]
 		.iter()
 		.map(|name| name.to_string())
 		.collect();
@@ -150,6 +180,7 @@ fn multi_target_save_load_keeps_context_path() {
 	let loaded = MultiTargetLSTMModel::load(&path).unwrap().extract_models().unwrap();
 	let reloaded = &loaded[0];
 	assert_eq!(reloaded.context_input_indices, CONTEXT_INDICES.to_vec());
+	assert_eq!(reloaded.tree_input_indices, vec![1, 2, 3]);
 	assert_eq!(
 		rows(&reloaded.forward_features(&input, false).unwrap()),
 		features_before

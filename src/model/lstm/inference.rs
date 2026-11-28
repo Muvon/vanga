@@ -460,7 +460,8 @@ impl LSTMModel {
 	}
 
 	/// The vector the tree model reads. With context columns it is the last step of
-	/// the input: every window-normalised column and the context columns. The trees
+	/// the input. When window summaries are present, only context and window summary
+	/// columns are kept. The trees
 	/// do not read the recurrent state then: it was fitted on the rows the trees train
 	/// on, so trees that read it learn its memorised part and are overconfident on new
 	/// rows. Context columns alone are not enough: the price and direction labels are
@@ -471,11 +472,17 @@ impl LSTMModel {
 	/// every batch until the final cat. Without it each stored batch pins a full
 	/// [batch, seq_len, hidden] graph and the run goes out of memory.
 	fn tree_features(&self, sequences: &Tensor) -> Result<Tensor> {
-		if self.context_input_indices.is_empty() {
+		if self.tree_input_indices.is_empty() && self.context_input_indices.is_empty() {
 			return Ok(self.forward_features(sequences, false)?.detach());
 		}
 		let seq_len = sequences.dim(1)?;
-		Ok(sequences.narrow(1, seq_len - 1, 1)?.squeeze(1)?.contiguous()?)
+		let last_step = sequences.narrow(1, seq_len - 1, 1)?.squeeze(1)?.contiguous()?;
+		if self.tree_input_indices.is_empty() {
+			return Ok(last_step);
+		}
+		let indices: Vec<u32> = self.tree_input_indices.iter().map(|&index| index as u32).collect();
+		let index_tensor = Tensor::from_vec(indices, self.tree_input_indices.len(), sequences.device())?;
+		Ok(last_step.index_select(&index_tensor, 1)?.contiguous()?)
 	}
 
 	pub async fn predict(&self, sequences: &Array3<f64>) -> Result<Array2<f64>> {
@@ -1205,7 +1212,7 @@ mod tests {
 		// Create XGBoost config with custom feature_dim
 		let xgb_config = XGBoostConfig {
 			enabled: true,
-			pool_data: Vec::new(),
+			pool_symbols: Vec::new(),
 			fit_recency: false,
 			feature_dim: 256, // Custom value different from default
 			n_estimators: 100,

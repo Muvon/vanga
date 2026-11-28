@@ -7,13 +7,18 @@
 //! The configured objective selects either the SmartCore forest or Forust boosted trees.
 
 use crate::config::model::XGBoostConfig;
-use crate::model::boosted_backend::{BoostedTrees, BOOSTED_META_SUFFIX, BOOSTED_MODEL_SUFFIX};
+use crate::model::boosted_backend::{default_class_groups, BoostedTrees, BOOSTED_META_SUFFIX, BOOSTED_MODEL_SUFFIX};
 use crate::model::smartcore_backend::{SmartCoreRegressor, SMARTCORE_META_SUFFIX, SMARTCORE_MODEL_SUFFIX};
 use crate::utils::error::{Result, VangaError};
 
 use candle_core::{Device, Tensor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+pub(crate) const TRADE_REQUIRES_BOOSTED_TREES: &str = concat!(
+	"The trade target needs model.xgboost.objective = \"BoostedTrees\" because class groups are not supported ",
+	"by the SmartCore forest backend"
+);
 
 enum TreeModel {
 	// Both boxed: the two models differ in size by hundreds of bytes.
@@ -36,6 +41,7 @@ fn remove_model_file_if_exists(path: &str, suffix: &str) -> Result<()> {
 /// Hybrid tree regressor selected by the existing XGBoost configuration
 pub struct XGBoostRegressor {
 	model: TreeModel,
+	class_groups: Vec<Vec<usize>>,
 }
 
 /// XGBoost model metadata for persistence (backward compatibility)
@@ -57,7 +63,10 @@ impl XGBoostRegressor {
 			log::info!("🔄 Creating XGBoost regressor with SmartCore backend");
 			TreeModel::Forest(Box::new(SmartCoreRegressor::new(config, device)))
 		};
-		Self { model }
+		Self {
+			model,
+			class_groups: default_class_groups(),
+		}
 	}
 
 	/// Train the selected tree model on LSTM features
@@ -78,7 +87,12 @@ impl XGBoostRegressor {
 		val_targets: Option<&Tensor>,
 	) -> Result<()> {
 		match &mut self.model {
-			TreeModel::Forest(model) => model.train(features, targets, val_features, val_targets),
+			TreeModel::Forest(model) => {
+				if self.class_groups != default_class_groups() {
+					return Err(VangaError::ConfigError(TRADE_REQUIRES_BOOSTED_TREES.to_string()));
+				}
+				model.train(features, targets, val_features, val_targets)
+			}
 			TreeModel::Boosted(model) => model.train(features, targets, val_features, val_targets),
 		}
 	}
@@ -144,6 +158,13 @@ impl XGBoostRegressor {
 		}
 	}
 
+	pub fn set_class_groups(&mut self, groups: &[&[usize]]) {
+		self.class_groups = groups.iter().map(|group| group.to_vec()).collect();
+		if let TreeModel::Boosted(model) = &mut self.model {
+			model.set_class_groups(groups);
+		}
+	}
+
 	/// Get access to the SmartCore backend for advanced operations
 	pub fn get_backend(&self) -> Option<&SmartCoreRegressor> {
 		match &self.model {
@@ -186,12 +207,17 @@ impl XGBoostRegressor {
 	/// Load model from file
 	pub fn load_model(path: &str, device: Device) -> Result<Self> {
 		let boosted_metadata = format!("{}{}", path, BOOSTED_META_SUFFIX);
-		let model = if std::path::Path::new(&boosted_metadata).exists() {
-			TreeModel::Boosted(Box::new(BoostedTrees::load_model(path, device)?))
+		let (model, class_groups) = if std::path::Path::new(&boosted_metadata).exists() {
+			let model = BoostedTrees::load_model(path, device)?;
+			let class_groups = model.class_groups().to_vec();
+			(TreeModel::Boosted(Box::new(model)), class_groups)
 		} else {
-			TreeModel::Forest(Box::new(SmartCoreRegressor::load_model(path, device)?))
+			(
+				TreeModel::Forest(Box::new(SmartCoreRegressor::load_model(path, device)?)),
+				default_class_groups(),
+			)
 		};
-		Ok(Self { model })
+		Ok(Self { model, class_groups })
 	}
 
 	pub fn model_metadata_exists(path: &str) -> bool {

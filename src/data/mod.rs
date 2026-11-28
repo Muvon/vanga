@@ -466,6 +466,68 @@ impl DataPipeline {
 			)
 			.await?;
 		let all_sequences_data = retain_computable_target_rows(all_sequences_data)?;
+		let mut trade_forest_rows = HashMap::new();
+		if config.targets.trade {
+			let sequence_count = all_sequences_data.sequences.shape()[0];
+			let sequence_length = all_sequences_data.sequences.shape()[1];
+			if sequence_length == 0 {
+				return Err(VangaError::DataError(
+					"Trade forest rows require sequences with at least one time step".to_string(),
+				));
+			}
+			let last_step = all_sequences_data
+				.sequences
+				.slice(ndarray::s![.., sequence_length - 1, ..]);
+			for horizon in &config.horizons {
+				let labels = all_sequences_data
+					.targets
+					.trade
+					.get(horizon)
+					.ok_or_else(|| VangaError::DataError(format!("Missing trade targets for horizon {horizon}")))?;
+				if labels.len() != sequence_count {
+					return Err(VangaError::DataError(format!(
+						"Trade target row count {} does not match {} sequences for horizon {}",
+						labels.len(),
+						sequence_count,
+						horizon
+					)));
+				}
+				let labelled_rows: Vec<usize> = labels
+					.iter()
+					.enumerate()
+					.filter(|(_, label)| (0..crate::config::model::NUM_CLASSES as i32).contains(*label))
+					.map(|(row, _)| row)
+					.collect();
+				if labelled_rows.is_empty() {
+					return Err(VangaError::DataError(format!(
+						"Trade target has no computable labels for horizon {horizon}"
+					)));
+				}
+				let inputs = last_step.select(ndarray::Axis(0), &labelled_rows);
+				let targets = ndarray::Array2::from_shape_vec(
+					(labelled_rows.len(), 1),
+					labelled_rows.iter().map(|row| f64::from(labels[*row])).collect(),
+				)
+				.map_err(|error| {
+					VangaError::DataError(format!(
+						"Failed to shape trade forest targets for horizon {}: {}",
+						horizon, error
+					))
+				})?;
+				let sequence_indices = labelled_rows
+					.iter()
+					.map(|row| all_sequences_data.sequence_indices[*row])
+					.collect();
+				trade_forest_rows.insert(
+					(crate::targets::TargetType::Trade, horizon.clone()),
+					TradeForestRows {
+						sequence_indices,
+						inputs,
+						targets,
+					},
+				);
+			}
+		}
 
 		// STEP 3: Convert to SequenceWithTargets format
 		let all_sequences = crate::data::balance::create_sequences_with_targets(
@@ -1029,6 +1091,7 @@ impl DataPipeline {
 
 		Ok(TargetSpecificWindows {
 			windows_by_target: target_specific_windows,
+			trade_forest_rows,
 			feature_names,
 			row_timestamps,
 		})
@@ -1596,8 +1659,18 @@ pub struct TrainingWindow {
 pub struct TargetSpecificWindows {
 	/// Windows organized by target: (TargetType, Horizon) -> Vec<TrainingWindow>
 	pub windows_by_target: HashMap<(crate::targets::TargetType, String), Vec<TrainingWindow>>,
+	/// Every computable trade row before balancing, because the trade target's trees train on every labelled row.
+	pub trade_forest_rows: HashMap<(crate::targets::TargetType, String), TradeForestRows>,
 	/// Shared metadata
 	pub feature_names: Vec<String>,
 	/// Timestamp in seconds for every processed row addressed by sequence indices.
 	pub row_timestamps: Vec<i64>,
+}
+
+/// Last-step inputs, labels, and source indices kept because the trade target's trees train on every labelled row.
+#[derive(Debug)]
+pub struct TradeForestRows {
+	pub sequence_indices: Vec<(usize, usize)>,
+	pub inputs: ndarray::Array2<f64>,
+	pub targets: ndarray::Array2<f64>,
 }

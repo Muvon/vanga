@@ -102,6 +102,7 @@ impl LSTMModel {
 			},
 			dain_normalization: None,
 			context_input_indices: Vec::new(),
+			tree_input_indices: Vec::new(),
 		})
 	}
 
@@ -383,10 +384,11 @@ impl LSTMModel {
 		recurrent_width + self.context_input_indices.len()
 	}
 
-	/// Width of the vector the tree model reads: one input step when there are context
-	/// columns, the whole head input otherwise.
+	/// Width of the vector the tree model reads.
 	pub fn tree_feature_size(&self) -> usize {
-		if self.context_input_indices.is_empty() {
+		if !self.tree_input_indices.is_empty() {
+			self.tree_input_indices.len()
+		} else if self.context_input_indices.is_empty() {
 			self.latent_size()
 		} else {
 			self.config.input_size
@@ -416,6 +418,33 @@ impl LSTMModel {
 			));
 		}
 		self.context_input_indices = indices;
+		Ok(())
+	}
+
+	/// Set which last-step input columns feed the tree model. An empty list keeps the existing tree input.
+	/// Fitted trees were fitted on one set of columns, so the set cannot change once they are trained.
+	pub fn set_tree_input_indices(&mut self, indices: Vec<usize>) -> Result<()> {
+		let trees_are_trained = self.xgboost_model.as_ref().is_some_and(|trees| trees.is_trained());
+		if trees_are_trained && self.tree_input_indices != indices {
+			return Err(VangaError::ModelError(
+				"Tree input indices cannot change after the tree model is trained".to_string(),
+			));
+		}
+		if let Some(&index) = indices.iter().find(|&&index| index >= self.config.input_size) {
+			return Err(VangaError::ModelError(format!(
+				"Tree input index {} is outside the {} input features",
+				index, self.config.input_size
+			)));
+		}
+		let mut sorted = indices.clone();
+		sorted.sort_unstable();
+		sorted.dedup();
+		if sorted.len() != indices.len() {
+			return Err(VangaError::ModelError(
+				"Tree input indices contain duplicates".to_string(),
+			));
+		}
+		self.tree_input_indices = indices;
 		Ok(())
 	}
 
@@ -1078,6 +1107,7 @@ impl LSTMModel {
 		input_size: usize,
 		output_size: usize,
 		context_input_indices: Vec<usize>,
+		tree_input_indices: Vec<usize>,
 	) -> Result<Self> {
 		let path = path.as_ref();
 
@@ -1094,6 +1124,7 @@ impl LSTMModel {
 		let mut model = Self::from_model_config(model_config, input_size, output_size)?;
 		// Must be set before the network is built: the output layer width depends on it
 		model.set_context_input_indices(context_input_indices)?;
+		model.set_tree_input_indices(tree_input_indices)?;
 		let config_path = path.with_extension("config");
 		let data = std::fs::read(&config_path)
 			.map_err(|e| VangaError::IoError(format!("Failed to read config file: {}", e)))?;

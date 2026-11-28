@@ -43,6 +43,12 @@ pub struct FeatureConfig {
 	/// removes. Off by default: turning it on changes the input width of a model.
 	#[serde(default)]
 	pub context: ContextFeaturesConfig,
+
+	/// Summaries of the input sequence window computed from the raw data columns.
+	/// With them the tree model reads only columns that are not scaled per window: context and window summary.
+	/// Off by default: turning it on changes the input width of a model.
+	#[serde(default)]
+	pub window_summary: WindowSummaryFeaturesConfig,
 }
 
 pub fn default_stats_window_bars() -> usize {
@@ -63,6 +69,7 @@ impl Default for FeatureConfig {
 			liquidity_features: Default::default(),
 			regime_features: Default::default(),
 			context: Default::default(),
+			window_summary: Default::default(),
 		}
 	}
 }
@@ -82,6 +89,11 @@ impl FeatureConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextFeaturesConfig {
+	pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WindowSummaryFeaturesConfig {
 	pub enabled: bool,
 }
 

@@ -1,4 +1,6 @@
-use super::training::{multiclass_brier_score, pooled_forest_depth, thin_forest_rows};
+use super::training::{forest_training_layout, multiclass_brier_score, pooled_forest_depth, thin_forest_rows};
+use super::{ForestPool, ForestPoolKind};
+use ndarray::array;
 use std::collections::BTreeSet;
 
 #[test]
@@ -8,6 +10,27 @@ fn pooled_forest_depth_scales_with_total_rows() {
 	assert_eq!(pooled_forest_depth(7, 100, 100), 7);
 	// Fewer rows than this symbol has (rows thinned by age, no pool) never make the forest shallower
 	assert_eq!(pooled_forest_depth(7, 100, 40), 7);
+}
+
+#[test]
+fn every_row_pool_replaces_balanced_own_training_rows() {
+	let pool = ForestPool {
+		inputs: array![[1.0], [2.0], [3.0], [4.0], [5.0]],
+		targets: array![[0.0], [1.0], [2.0], [3.0], [4.0]],
+		validation_inputs: array![[6.0], [7.0], [8.0]],
+		validation_targets: array![[0.0], [2.0], [4.0]],
+		anchor_times: vec![10, 20, 30, 40, 50],
+		kind: ForestPoolKind::EveryRow {
+			own_training_rows: 3,
+			own_validation_rows: 2,
+		},
+	};
+
+	let layout = forest_training_layout(25, Some(&pool)).unwrap();
+
+	assert!(!layout.prepend_balanced_own_rows);
+	assert_eq!(layout.own_rows, 3);
+	assert_eq!(layout.other_rows, 2);
 }
 
 #[test]

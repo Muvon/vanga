@@ -2,10 +2,14 @@ use std::collections::HashMap;
 
 use crate::config::model::HiddenUnitsConfig;
 use crate::config::TrainingConfig;
+use crate::data::TradeForestRows;
+use crate::model::lstm::{ForestPool, ForestPoolKind};
 use crate::utils::error::Result;
+use ndarray::array;
 
 use super::trainer::{
-	pool_rows_before_validation, validate_continue_training_compatibility, validate_pool_feature_names,
+	concatenate_forest_pools, every_row_forest_pool, pool_data_paths, pool_rows_before_validation,
+	validate_continue_training_compatibility, validate_pool_feature_names, EveryRowPoolSource,
 };
 
 struct ContinueTrainingCompatibilityFixture {
@@ -145,6 +149,153 @@ fn forest_pool_feature_name_mismatch_is_an_error() {
 	let error = validate_pool_feature_names(&own, &pool, std::path::Path::new("pool.csv")).unwrap_err();
 
 	assert!(error.to_string().contains("feature-name mismatch"));
+}
+
+#[test]
+fn concatenating_forest_pools_keeps_validation_rows() {
+	let first = ForestPool {
+		inputs: array![[1.0, 2.0]],
+		targets: array![[0.0]],
+		validation_inputs: array![[3.0, 4.0]],
+		validation_targets: array![[1.0]],
+		anchor_times: vec![10],
+		kind: ForestPoolKind::OtherSymbolsBalanced,
+	};
+	let second = ForestPool {
+		inputs: array![[5.0, 6.0]],
+		targets: array![[2.0]],
+		validation_inputs: array![[7.0, 8.0], [9.0, 10.0]],
+		validation_targets: array![[3.0], [4.0]],
+		anchor_times: vec![20],
+		kind: ForestPoolKind::OtherSymbolsBalanced,
+	};
+
+	let combined = concatenate_forest_pools(&[first, second]).unwrap();
+
+	assert_eq!(combined.validation_inputs, array![[3.0, 4.0], [7.0, 8.0], [9.0, 10.0]]);
+	assert_eq!(combined.validation_targets, array![[1.0], [3.0], [4.0]]);
+	assert_eq!(combined.kind, ForestPoolKind::OtherSymbolsBalanced);
+}
+
+#[test]
+fn every_row_pool_uses_the_own_validation_span_and_keeps_the_own_symbol_first() {
+	let sequence_indices = vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)];
+	let own_rows = TradeForestRows {
+		sequence_indices: sequence_indices.clone(),
+		inputs: array![
+			[1.0, 101.0],
+			[2.0, 102.0],
+			[3.0, 103.0],
+			[4.0, 104.0],
+			[5.0, 105.0],
+			[6.0, 106.0]
+		],
+		targets: array![[0.0], [1.0], [2.0], [3.0], [4.0], [0.0]],
+	};
+	let other_rows = TradeForestRows {
+		sequence_indices,
+		inputs: array![
+			[11.0, 201.0],
+			[12.0, 202.0],
+			[13.0, 203.0],
+			[14.0, 204.0],
+			[15.0, 205.0],
+			[16.0, 206.0]
+		],
+		targets: array![[4.0], [3.0], [2.0], [1.0], [0.0], [4.0]],
+	};
+	let timestamps = [100, 200, 300, 400, 500, 600];
+	let own = every_row_forest_pool(
+		&own_rows,
+		&timestamps,
+		400,
+		500,
+		50,
+		&[1],
+		EveryRowPoolSource::OwnSymbol,
+	)
+	.unwrap();
+	let other = every_row_forest_pool(
+		&other_rows,
+		&timestamps,
+		400,
+		500,
+		50,
+		&[1],
+		EveryRowPoolSource::OtherSymbol,
+	)
+	.unwrap();
+
+	let combined = concatenate_forest_pools(&[own, other]).unwrap();
+
+	assert_eq!(
+		combined.inputs,
+		array![[101.0], [102.0], [103.0], [201.0], [202.0], [203.0]]
+	);
+	assert_eq!(combined.validation_inputs, array![[104.0], [105.0], [204.0], [205.0]]);
+	assert_eq!(combined.anchor_times, vec![100, 200, 300, 100, 200, 300]);
+	assert_eq!(
+		combined.kind,
+		ForestPoolKind::EveryRow {
+			own_training_rows: 3,
+			own_validation_rows: 2,
+		}
+	);
+}
+
+/// A training config whose own data file is `ETHUSDT.csv` in `directory`, with files written for `symbols`.
+fn pool_config(directory: &std::path::Path, symbols: &[&str], pool_symbols: &[&str]) -> TrainingConfig {
+	for symbol in symbols {
+		std::fs::write(directory.join(format!("{symbol}.csv")), "timestamp,close\n").unwrap();
+	}
+	let mut config = TrainingConfig {
+		symbol: "ETHUSDT".to_string(),
+		data_path: directory.join("ETHUSDT.csv"),
+		..TrainingConfig::default()
+	};
+	config.model.xgboost.pool_symbols = pool_symbols.iter().map(|symbol| symbol.to_string()).collect();
+	config
+}
+
+#[test]
+fn pool_symbols_resolve_to_files_beside_the_own_data_file() {
+	let temp = tempfile::tempdir().unwrap();
+	let config = pool_config(temp.path(), &["ETHUSDT", "BTCUSDT", "SOLUSDT"], &["BTCUSDT", "SOLUSDT"]);
+
+	let paths = pool_data_paths(&config).unwrap();
+
+	assert_eq!(
+		paths,
+		vec![temp.path().join("BTCUSDT.csv"), temp.path().join("SOLUSDT.csv")]
+	);
+}
+
+#[test]
+fn no_pool_symbols_give_no_pool_files() {
+	let temp = tempfile::tempdir().unwrap();
+	let config = pool_config(temp.path(), &["ETHUSDT", "BTCUSDT"], &[]);
+
+	assert!(pool_data_paths(&config).unwrap().is_empty());
+}
+
+#[test]
+fn pool_symbol_without_a_file_is_an_error() {
+	let temp = tempfile::tempdir().unwrap();
+	let config = pool_config(temp.path(), &["ETHUSDT", "BTCUSDT"], &["BTCUSDT", "SOLUSDT"]);
+
+	let error = pool_data_paths(&config).unwrap_err();
+
+	assert!(error.to_string().contains("SOLUSDT.csv"));
+}
+
+#[test]
+fn pool_symbols_reject_the_symbol_being_trained() {
+	let temp = tempfile::tempdir().unwrap();
+	let config = pool_config(temp.path(), &["ETHUSDT", "BTCUSDT"], &["BTCUSDT", "ETHUSDT"]);
+
+	let error = pool_data_paths(&config).unwrap_err();
+
+	assert!(error.to_string().contains("lists ETHUSDT"));
 }
 
 #[test]

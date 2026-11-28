@@ -8,7 +8,7 @@
 //! - Gradient flow monitoring and validation
 
 use super::config::{LSTMModel, OptimizerWrapper};
-use super::ForestInputs;
+use super::{ForestInputs, ForestPool, ForestPoolKind};
 
 use crate::targets::TargetType;
 use crate::utils::diagnostics::TrainingDiagnostics;
@@ -44,6 +44,47 @@ const PROBABILITY_FLOOR: f64 = 1e-12;
 /// a leaf keeps about as many rows as the configured depth gives on this symbol's rows alone.
 pub(crate) fn pooled_forest_depth(configured_depth: usize, own_rows: usize, total_rows: usize) -> usize {
 	configured_depth + (total_rows as f64 / own_rows as f64).log2().ceil() as usize
+}
+
+/// Which rows the trees train on: whether the own balanced rows go in front of the pool's rows, and how many of
+/// the training rows are the own symbol's and how many other symbols'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForestTrainingLayout {
+	pub prepend_balanced_own_rows: bool,
+	pub own_rows: usize,
+	pub other_rows: usize,
+}
+
+pub(crate) fn forest_training_layout(
+	balanced_own_rows: usize,
+	forest_pool: Option<&ForestPool>,
+) -> Result<ForestTrainingLayout> {
+	match forest_pool.map(|pool| (pool, pool.kind)) {
+		Some((pool, ForestPoolKind::OtherSymbolsBalanced)) => Ok(ForestTrainingLayout {
+			prepend_balanced_own_rows: true,
+			own_rows: balanced_own_rows,
+			other_rows: pool.inputs.nrows(),
+		}),
+		Some((pool, ForestPoolKind::EveryRow { own_training_rows, .. })) => {
+			if own_training_rows == 0 || own_training_rows > pool.inputs.nrows() {
+				return Err(VangaError::DataError(format!(
+					"Every-row forest pool has {} own training rows in {} total rows",
+					own_training_rows,
+					pool.inputs.nrows()
+				)));
+			}
+			Ok(ForestTrainingLayout {
+				prepend_balanced_own_rows: false,
+				own_rows: own_training_rows,
+				other_rows: pool.inputs.nrows() - own_training_rows,
+			})
+		}
+		None => Ok(ForestTrainingLayout {
+			prepend_balanced_own_rows: true,
+			own_rows: balanced_own_rows,
+			other_rows: 0,
+		}),
+	}
 }
 
 /// Rows the forest keeps for one half-life, as indices into the inputs. A row's chance to stay halves with every
@@ -2886,11 +2927,29 @@ impl LSTMModel {
 		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
 		let forest_pool = forest_inputs.and_then(|inputs| inputs.pool.as_ref());
-		if forest_pool.is_some() && self.context_input_indices.is_empty() {
+		if config.model.xgboost.fit_recency
+			&& forest_pool.is_some_and(|pool| matches!(pool.kind, ForestPoolKind::EveryRow { .. }))
+		{
 			return Err(VangaError::ConfigError(
-				"model.xgboost.pool_data requires features.context.enabled because pooled rows carry the last input step, not LSTM hidden states"
-					.to_string(),
+				concat!(
+					"model.xgboost.fit_recency cannot be used with an every-row forest pool because its thinning ",
+					"re-balances the classes, the opposite of training on every row"
+				)
+				.to_string(),
 			));
+		}
+		if forest_pool.is_some() && self.context_input_indices.is_empty() {
+			let message = match forest_pool.map(|pool| pool.kind) {
+				Some(ForestPoolKind::EveryRow { .. }) => concat!(
+					"Every-row trade forest training requires features.context.enabled because its rows carry the ",
+					"last input step, not LSTM hidden states"
+				),
+				_ => concat!(
+					"model.xgboost.pool_symbols requires features.context.enabled because pooled rows carry the last ",
+					"input step, not LSTM hidden states"
+				),
+			};
+			return Err(VangaError::ConfigError(message.to_string()));
 		}
 		// Store validation data for evaluation if provided
 		if let Some(val_seq) = val_sequences {
@@ -2981,8 +3040,11 @@ impl LSTMModel {
 
 		// Convert targets to tensor
 		let targets_tensor = self.convert_targets_to_tensor(targets)?;
-		let own_rows = lstm_features.dim(0)?;
-		let (forest_features, forest_targets, pooled_rows) = if let Some(pool) = forest_pool {
+		let balanced_own_rows = lstm_features.dim(0)?;
+		let training_layout = forest_training_layout(balanced_own_rows, forest_pool)?;
+		let tree_own_rows = training_layout.own_rows;
+		let pooled_rows = training_layout.other_rows;
+		let (forest_features, forest_targets) = if let Some(pool) = forest_pool {
 			let own_feature_width = lstm_features.dim(1)?;
 			if pool.inputs.ncols() != own_feature_width {
 				return Err(VangaError::ModelError(format!(
@@ -2998,13 +3060,23 @@ impl LSTMModel {
 			)?
 			.to_dtype(lstm_features.dtype())?;
 			let pool_targets = self.convert_targets_to_tensor(&pool.targets)?;
-			(
-				Tensor::cat(&[&lstm_features, &pool_features], 0)?.contiguous()?,
-				Tensor::cat(&[&targets_tensor, &pool_targets], 0)?.contiguous()?,
-				pool.inputs.nrows(),
-			)
+			if pool_targets.dim(1)? != targets_tensor.dim(1)? {
+				return Err(VangaError::ModelError(format!(
+					"Forest pool target width mismatch: own targets have {}, pool targets have {}",
+					targets_tensor.dim(1)?,
+					pool_targets.dim(1)?
+				)));
+			}
+			if training_layout.prepend_balanced_own_rows {
+				(
+					Tensor::cat(&[&lstm_features, &pool_features], 0)?.contiguous()?,
+					Tensor::cat(&[&targets_tensor, &pool_targets], 0)?.contiguous()?,
+				)
+			} else {
+				(pool_features, pool_targets)
+			}
 		} else {
-			(lstm_features.clone(), targets_tensor.clone(), 0)
+			(lstm_features.clone(), targets_tensor.clone())
 		};
 
 		// Determine XGBoost objective and metric based on target type
@@ -3054,6 +3126,117 @@ impl LSTMModel {
 		} else {
 			None
 		};
+		let balanced_own_validation_rows = match (&val_lstm_features, &val_targets_tensor) {
+			(Some(features), Some(_)) => features.dim(0)?,
+			_ => 0,
+		};
+		let mut tree_own_validation_rows = balanced_own_validation_rows;
+		let mut pooled_validation_rows = 0;
+		// Without own validation sequences the trees get no validation rows from the own symbol, targets included.
+		let own_validation = match &val_lstm_features {
+			Some(_) => (val_lstm_features.clone(), val_targets_tensor.clone()),
+			None => (None, None),
+		};
+		let (tree_val_features, tree_val_targets) = if let Some(pool) = forest_pool {
+			match pool.kind {
+				ForestPoolKind::EveryRow {
+					own_validation_rows, ..
+				} => {
+					if pool.validation_inputs.nrows() == 0 {
+						return Err(VangaError::ModelError(
+							"Every-row forest pool requires validation rows".to_string(),
+						));
+					}
+					if own_validation_rows == 0 || own_validation_rows > pool.validation_inputs.nrows() {
+						return Err(VangaError::ModelError(format!(
+							"Every-row forest pool has {} own validation rows in {} total rows",
+							own_validation_rows,
+							pool.validation_inputs.nrows()
+						)));
+					}
+					if pool.validation_inputs.ncols() != lstm_features.dim(1)? {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation input width mismatch: tree features have {}, pool inputs have {}",
+							lstm_features.dim(1)?,
+							pool.validation_inputs.ncols()
+						)));
+					}
+					if pool.validation_inputs.nrows() != pool.validation_targets.nrows() {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation row mismatch: {} inputs, {} targets",
+							pool.validation_inputs.nrows(),
+							pool.validation_targets.nrows()
+						)));
+					}
+					if pool.validation_targets.ncols() != targets_tensor.dim(1)? {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation target width mismatch: tree targets have {}, pool targets have {}",
+							targets_tensor.dim(1)?,
+							pool.validation_targets.ncols()
+						)));
+					}
+					let pool_features = Tensor::from_vec(
+						pool.validation_inputs.iter().copied().collect::<Vec<_>>(),
+						pool.validation_inputs.dim(),
+						lstm_features.device(),
+					)?
+					.to_dtype(lstm_features.dtype())?;
+					let pool_targets = self.convert_targets_to_tensor(&pool.validation_targets)?;
+					tree_own_validation_rows = own_validation_rows;
+					pooled_validation_rows = pool.validation_inputs.nrows() - own_validation_rows;
+					(Some(pool_features), Some(pool_targets))
+				}
+				ForestPoolKind::OtherSymbolsBalanced => match (&val_lstm_features, &val_targets_tensor) {
+					(Some(own_features), Some(own_targets)) => {
+						if pool.validation_inputs.ncols() != own_features.dim(1)? {
+							return Err(VangaError::ModelError(format!(
+									"Forest pool validation input width mismatch: own tree features have {}, pool inputs have {}",
+									own_features.dim(1)?,
+									pool.validation_inputs.ncols()
+								)));
+						}
+						if pool.validation_inputs.nrows() != pool.validation_targets.nrows() {
+							return Err(VangaError::ModelError(format!(
+								"Forest pool validation row mismatch: {} inputs, {} targets",
+								pool.validation_inputs.nrows(),
+								pool.validation_targets.nrows()
+							)));
+						}
+						if pool.validation_targets.ncols() != own_targets.dim(1)? {
+							return Err(VangaError::ModelError(format!(
+									"Forest pool validation target width mismatch: own targets have {}, pool targets have {}",
+									own_targets.dim(1)?,
+									pool.validation_targets.ncols()
+								)));
+						}
+						if pool.validation_inputs.nrows() == 0 {
+							(Some(own_features.clone()), Some(own_targets.clone()))
+						} else {
+							let pool_features = Tensor::from_vec(
+								pool.validation_inputs.iter().copied().collect::<Vec<_>>(),
+								pool.validation_inputs.dim(),
+								lstm_features.device(),
+							)?
+							.to_dtype(lstm_features.dtype())?;
+							let pool_targets = self.convert_targets_to_tensor(&pool.validation_targets)?;
+							pooled_validation_rows = pool.validation_inputs.nrows();
+							(
+								Some(Tensor::cat(&[own_features, &pool_features], 0)?.contiguous()?),
+								Some(Tensor::cat(&[own_targets, &pool_targets], 0)?.contiguous()?),
+							)
+						}
+					}
+					_ => own_validation,
+				},
+			}
+		} else {
+			own_validation
+		};
+		log::info!(
+			"🌲 Tree validation rows: own={}, pooled={}",
+			tree_own_validation_rows,
+			pooled_validation_rows
+		);
 
 		// Train XGBoost model on LSTM features as per paper
 		// Equation (9): ŷ = f(z) = Σ f_m(z) where z is LSTM hidden state
@@ -3068,14 +3251,21 @@ impl LSTMModel {
 		// many rows whether the forest trains on pooled rows, on rows thinned by age, or on both.
 		let train_regressor = |features: &Tensor, candidate_targets: &Tensor, candidate_rows: usize| {
 			let mut candidate_config = xgb_config.clone();
-			candidate_config.max_depth = pooled_forest_depth(configured_depth, own_rows, candidate_rows);
+			candidate_config.max_depth = pooled_forest_depth(configured_depth, tree_own_rows, candidate_rows);
 			let mut regressor = crate::model::xgboost::XGBoostRegressor::new(candidate_config, self.device.clone());
 			regressor.set_seed(config.training.seed);
+			if self
+				.target_context
+				.as_ref()
+				.is_some_and(|(_, target_type)| *target_type == TargetType::Trade)
+			{
+				regressor.set_class_groups(crate::targets::trade::TRADE_CLASS_GROUPS);
+			}
 			regressor.train(
 				features,
 				candidate_targets,
-				val_lstm_features.as_ref(),
-				val_targets_tensor.as_ref(),
+				tree_val_features.as_ref(),
+				tree_val_targets.as_ref(),
 			)?;
 			Ok::<_, VangaError>(regressor)
 		};
@@ -3092,11 +3282,11 @@ impl LSTMModel {
 			let validation_targets = val_targets.ok_or_else(|| {
 				VangaError::ConfigError("model.xgboost.fit_recency needs validation targets".to_string())
 			})?;
-			if inputs.own_anchor_times.len() != own_rows {
+			if inputs.own_anchor_times.len() != tree_own_rows {
 				return Err(VangaError::DataError(format!(
 					"Forest own anchor-time count {} does not match {} forest rows",
 					inputs.own_anchor_times.len(),
-					own_rows
+					tree_own_rows
 				)));
 			}
 			let pool_anchor_times = match &inputs.pool {
@@ -3144,13 +3334,13 @@ impl LSTMModel {
 				let probabilities = rows.into_iter().flatten().map(f64::from).collect::<Vec<_>>();
 				multiclass_brier_score(&probabilities, &validation_classes, crate::config::model::NUM_CLASSES)
 			};
-			let mut best_regressor = train_regressor(&forest_features, &forest_targets, own_rows + pooled_rows)?;
+			let mut best_regressor = train_regressor(&forest_features, &forest_targets, tree_own_rows + pooled_rows)?;
 			let mut best_score = score(&best_regressor)?;
 			let mut best_half_life = f64::INFINITY;
 			log::info!(
 				"🌲 Forest recency candidate: half-life={} seconds, own rows={}, pooled rows={}, validation Brier={:.6}",
 				best_half_life,
-				own_rows,
+				tree_own_rows,
 				pooled_rows,
 				best_score
 			);
@@ -3168,7 +3358,7 @@ impl LSTMModel {
 					half_life,
 					crate::config::model::NUM_CLASSES,
 				)?;
-				let candidate_own_rows = kept.iter().filter(|&&index| index < own_rows).count();
+				let candidate_own_rows = kept.iter().filter(|&&index| index < tree_own_rows).count();
 				if kept.is_empty() || candidate_own_rows == 0 {
 					break;
 				}
@@ -3208,13 +3398,13 @@ impl LSTMModel {
 			);
 			best_regressor
 		} else {
-			let total_rows = own_rows + pooled_rows;
+			let total_rows = tree_own_rows + pooled_rows;
 			let regressor = train_regressor(&forest_features, &forest_targets, total_rows)?;
 			log::info!(
 				"🌲 Forest training rows: own={}, pooled={}, max_depth={}",
-				own_rows,
+				tree_own_rows,
 				pooled_rows,
-				pooled_forest_depth(configured_depth, own_rows, total_rows)
+				pooled_forest_depth(configured_depth, tree_own_rows, total_rows)
 			);
 			regressor
 		};

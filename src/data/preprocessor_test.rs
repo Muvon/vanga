@@ -80,6 +80,57 @@ fn outlier_capping_skips_context_columns() {
 	);
 }
 
+#[test]
+fn outlier_capping_skips_window_summary_columns() {
+	let values = vec![0.1, 0.2, 0.1, 0.2, 0.1, 0.2, 0.1, 0.2, 9.0];
+	let frame = df!("win_volume" => values.clone(), "volume" => values.clone()).unwrap();
+	let cleaned = DataPreprocessor::new()
+		.remove_outliers_causal(frame, &OutlierMethod::ModifiedZScore, 4.0, 7)
+		.unwrap();
+	let read = |name: &str| -> Vec<f64> {
+		cleaned
+			.column(name)
+			.unwrap()
+			.f64()
+			.unwrap()
+			.into_no_null_iter()
+			.collect()
+	};
+	assert_eq!(read("win_volume"), values);
+	assert!(read("volume")[8] < 9.0);
+}
+
+#[tokio::test]
+async fn window_summary_needs_context_features() {
+	let rows = 24usize;
+	let close: Vec<f64> = (0..rows).map(|row| 100.0 + row as f64).collect();
+	let frame = df!(
+		"timestamp" => (0..rows as i64).collect::<Vec<_>>(),
+		"open" => close.clone(),
+		"high" => close.iter().map(|value| value + 1.0).collect::<Vec<_>>(),
+		"low" => close.iter().map(|value| value - 1.0).collect::<Vec<_>>(),
+		"close" => close,
+		"volume" => vec![10.0; rows],
+	)
+	.unwrap();
+	let mut features = crate::config::FeatureConfig::default();
+	features.technical_indicators.enabled = false;
+	features.window_summary.enabled = true;
+	let error = DataPreprocessor::new()
+		.process_features_only(
+			frame,
+			&crate::config::training::DataConfig::default(),
+			Some(&features),
+			None,
+		)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		error.to_string(),
+		"Configuration error: features.window_summary.enabled needs features.context.enabled"
+	);
+}
+
 #[tokio::test]
 async fn context_columns_are_added_only_when_enabled() {
 	let rows = 120usize;

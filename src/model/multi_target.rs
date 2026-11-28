@@ -720,23 +720,24 @@ impl MultiTargetLSTMModel {
 			)));
 		}
 
-		if let Some(names) = &state.feature_names {
-			if names.len() != state.input_size {
-				return Err(VangaError::SerializationError(format!(
-					"Feature names count {} does not match input_size {}",
-					names.len(),
-					state.input_size
-				)));
-			}
-		} else {
-			log::warn!("⚠️ Model has no feature_names; using count-only feature validation");
+		let feature_names = state
+			.feature_names
+			.as_ref()
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing feature_names".to_string()))?;
+		if feature_names.len() != state.input_size {
+			return Err(VangaError::SerializationError(format!(
+				"Feature names count {} does not match input_size {}",
+				feature_names.len(),
+				state.input_size
+			)));
 		}
 
-		let context_input_indices = state
-			.feature_names
-			.as_deref()
-			.map(crate::features::context::context_column_indices)
-			.unwrap_or_default();
+		let context_input_indices = crate::features::context::context_column_indices(feature_names);
+		let tree_input_indices = crate::features::window_summary::tree_input_column_indices(feature_names);
+		let training_config = state
+			.training_config
+			.as_ref()
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing training_config".to_string()))?;
 
 		// Load individual models
 		let mut models = Vec::with_capacity(state.num_targets);
@@ -745,23 +746,18 @@ impl MultiTargetLSTMModel {
 			let model_base_path = format!("{}_{}", base_path.to_string_lossy(), i);
 			log::debug!("Loading model {} from base path: {}", i + 1, model_base_path);
 
-			// UNIFIED APPROACH: Use load_with_model_config to respect stored architecture
-			let mut model = if let Some(training_config) = &state.training_config {
-				log::debug!(
-					"🔧 Loading model {} with stored training_config.model architecture",
-					i + 1
-				);
-				LSTMModel::load_with_model_config(
-					&model_base_path,
-					&training_config.model,
-					state.input_size,
-					crate::config::model::NUM_CLASSES,
-					context_input_indices.clone(),
-				)?
-			} else {
-				log::warn!("⚠️ Loading legacy model {} without training config", i + 1);
-				LSTMModel::load(&model_base_path)?
-			};
+			log::debug!(
+				"🔧 Loading model {} with stored training_config.model architecture",
+				i + 1
+			);
+			let mut model = LSTMModel::load_with_model_config(
+				&model_base_path,
+				&training_config.model,
+				state.input_size,
+				crate::config::model::NUM_CLASSES,
+				context_input_indices.clone(),
+				tree_input_indices.clone(),
+			)?;
 
 			// CRITICAL FIX: Restore target context after loading
 			// The target_context is lost during serialization/deserialization
@@ -784,8 +780,9 @@ impl MultiTargetLSTMModel {
 			state.num_targets
 		);
 
-		// Handle backward compatibility - if no trained_horizons in metadata, use default
-		let trained_horizons = state.trained_horizons.unwrap_or_else(|| vec!["1h".to_string()]);
+		let trained_horizons = state
+			.trained_horizons
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing trained_horizons".to_string()))?;
 
 		Ok(Self {
 			models,
@@ -810,8 +807,10 @@ impl MultiTargetLSTMModel {
 		}
 		// Context columns reach the output layer directly; this must run before the networks are built
 		let context_input_indices = crate::features::context::context_column_indices(&names);
+		let tree_input_indices = crate::features::window_summary::tree_input_column_indices(&names);
 		for model in &mut self.models {
 			model.set_context_input_indices(context_input_indices.clone())?;
+			model.set_tree_input_indices(tree_input_indices.clone())?;
 		}
 		self.feature_names = Some(names);
 		Ok(())

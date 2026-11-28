@@ -14,6 +14,17 @@ pub const NEITHER_WIN_CLASS: i32 = 2;
 pub const SHORT_STOPPED_CLASS: i32 = 3;
 pub const LONG_WIN_CLASS: i32 = 4;
 
+/// Ordered outcomes fitted by the trade target's boosted trees: short win, no trade, and long win.
+pub const TRADE_CLASS_GROUPS: &[&[usize]] = &[
+	&[SHORT_WIN_CLASS as usize],
+	&[
+		LONG_STOPPED_CLASS as usize,
+		NEITHER_WIN_CLASS as usize,
+		SHORT_STOPPED_CLASS as usize,
+	],
+	&[LONG_WIN_CLASS as usize],
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SideOutcome {
 	Open,

@@ -77,7 +77,7 @@ mod context_skip_test;
 // Re-export main types for backward compatibility
 
 pub use config::{LSTMConfig, LSTMModel, ModelState, OptimizerWrapper, TargetFormat, TrainingConfig};
-pub use forest_pool::{ForestInputs, ForestPool};
+pub use forest_pool::{ForestInputs, ForestPool, ForestPoolKind};
 
 // Re-export core functionality including test helpers
 #[cfg(test)]
