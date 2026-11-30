@@ -102,6 +102,7 @@ impl LSTMModel {
 			},
 			dain_normalization: None,
 			context_input_indices: Vec::new(),
+			tree_input_indices: Vec::new(),
 		})
 	}
 
@@ -383,10 +384,11 @@ impl LSTMModel {
 		recurrent_width + self.context_input_indices.len()
 	}
 
-	/// Width of the vector the tree model reads: one input step when there are context
-	/// columns, the whole head input otherwise.
+	/// Width of the vector the tree model reads.
 	pub fn tree_feature_size(&self) -> usize {
-		if self.context_input_indices.is_empty() {
+		if !self.tree_input_indices.is_empty() {
+			self.tree_input_indices.len()
+		} else if self.context_input_indices.is_empty() {
 			self.latent_size()
 		} else {
 			self.config.input_size
@@ -416,6 +418,33 @@ impl LSTMModel {
 			));
 		}
 		self.context_input_indices = indices;
+		Ok(())
+	}
+
+	/// Set which last-step input columns feed the tree model. An empty list keeps the existing tree input.
+	/// Fitted trees were fitted on one set of columns, so the set cannot change once they are trained.
+	pub fn set_tree_input_indices(&mut self, indices: Vec<usize>) -> Result<()> {
+		let trees_are_trained = self.xgboost_model.as_ref().is_some_and(|trees| trees.is_trained());
+		if trees_are_trained && self.tree_input_indices != indices {
+			return Err(VangaError::ModelError(
+				"Tree input indices cannot change after the tree model is trained".to_string(),
+			));
+		}
+		if let Some(&index) = indices.iter().find(|&&index| index >= self.config.input_size) {
+			return Err(VangaError::ModelError(format!(
+				"Tree input index {} is outside the {} input features",
+				index, self.config.input_size
+			)));
+		}
+		let mut sorted = indices.clone();
+		sorted.sort_unstable();
+		sorted.dedup();
+		if sorted.len() != indices.len() {
+			return Err(VangaError::ModelError(
+				"Tree input indices contain duplicates".to_string(),
+			));
+		}
+		self.tree_input_indices = indices;
 		Ok(())
 	}
 
@@ -796,7 +825,7 @@ impl LSTMModel {
 		if let Some(xgb_model) = &self.xgboost_model {
 			// Only save if XGBoost model is trained
 			if xgb_model.is_trained() {
-				// Use the base path directly - SmartCore will add its own extensions
+				// The selected tree backend adds its own extensions to the shared base path.
 				match xgb_model.save_model(&path.to_string_lossy()) {
 					Ok(_) => {
 						log::debug!("XGBoost model saved to: {}", path.display());
@@ -993,8 +1022,8 @@ impl LSTMModel {
 		model.trained = true;
 
 		// Load XGBoost model if present (hybrid model persistence)
-		let smartcore_meta_path = format!("{}.smartcore.meta", path.to_string_lossy());
-		if std::path::Path::new(&smartcore_meta_path).exists() {
+		let hybrid_model_path = path.to_string_lossy();
+		if crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_model_path) {
 			log::info!("🔄 Loading XGBoost model from: {}", path.display());
 			match crate::model::xgboost::XGBoostRegressor::load_model(&path.to_string_lossy(), model.device.clone()) {
 				Ok(xgb_model) => {
@@ -1019,7 +1048,7 @@ impl LSTMModel {
                              - Calculated features: {} × {} = {}\n\
                              \n\
                              SOLUTION:\n\
-                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.*\n\
+                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.* models/BTCUSDT_*.boosted.*\n\
                              2. Retrain the model with your current LSTM configuration\n\
                              3. Or update your LSTM config to match the trained model\n\
                              \n\
@@ -1056,7 +1085,7 @@ impl LSTMModel {
 		} else {
 			log::debug!(
 				"No XGBoost model found at: {} - using pure LSTM prediction",
-				smartcore_meta_path
+				hybrid_model_path
 			);
 			model.xgboost_model = None;
 		}
@@ -1078,6 +1107,7 @@ impl LSTMModel {
 		input_size: usize,
 		output_size: usize,
 		context_input_indices: Vec<usize>,
+		tree_input_indices: Vec<usize>,
 	) -> Result<Self> {
 		let path = path.as_ref();
 
@@ -1094,6 +1124,7 @@ impl LSTMModel {
 		let mut model = Self::from_model_config(model_config, input_size, output_size)?;
 		// Must be set before the network is built: the output layer width depends on it
 		model.set_context_input_indices(context_input_indices)?;
+		model.set_tree_input_indices(tree_input_indices)?;
 		let config_path = path.with_extension("config");
 		let data = std::fs::read(&config_path)
 			.map_err(|e| VangaError::IoError(format!("Failed to read config file: {}", e)))?;
@@ -1125,8 +1156,8 @@ impl LSTMModel {
 		model.trained = true;
 
 		// Load XGBoost model if present (hybrid model persistence)
-		let smartcore_meta_path = format!("{}.smartcore.meta", path.to_string_lossy());
-		if std::path::Path::new(&smartcore_meta_path).exists() {
+		let hybrid_model_path = path.to_string_lossy();
+		if crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_model_path) {
 			log::info!("🔄 Loading XGBoost model from: {}", path.display());
 			match crate::model::xgboost::XGBoostRegressor::load_model(&path.to_string_lossy(), model.device.clone()) {
 				Ok(xgb_model) => {
@@ -1151,7 +1182,7 @@ impl LSTMModel {
                              - Calculated features: {} × {} = {}\n\
                              \n\
                              SOLUTION:\n\
-                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.*\n\
+                             1. Delete incompatible model files: rm models/BTCUSDT_*.safetensors models/BTCUSDT_*.smartcore.* models/BTCUSDT_*.boosted.*\n\
                              2. Retrain the model with your current LSTM configuration\n\
                              3. Or update your LSTM config to match the trained model\n\
                              \n\
@@ -1188,7 +1219,7 @@ impl LSTMModel {
 		} else {
 			log::debug!(
 				"No XGBoost model found at: {} - using pure LSTM prediction",
-				smartcore_meta_path
+				hybrid_model_path
 			);
 			model.xgboost_model = None;
 		}

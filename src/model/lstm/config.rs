@@ -179,6 +179,9 @@ pub struct LSTMModel {
 	/// Positions of the context columns in the input feature vector; empty = no skip path.
 	/// Runtime only: re-derived from the feature names, never saved with the model state.
 	pub context_input_indices: Vec<usize>,
+	/// Positions of the last-step columns read by the tree; empty keeps the existing tree input.
+	/// Runtime only: re-derived from the feature names, never saved with the model state.
+	pub tree_input_indices: Vec<usize>,
 }
 
 /// Serializable model state for persistence - Enhanced with adaptive parameters

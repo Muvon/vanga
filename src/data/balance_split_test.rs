@@ -130,6 +130,71 @@ fn test_diversity_selector_returns_exact_count() {
 	);
 }
 
+const BUCKET_ROWS: usize = 100;
+const BUCKETS: usize = 10;
+const TAKEN_PER_BUCKET: usize = 30;
+
+/// One class, one row per time step, `strength` of a row given by its position.
+fn one_class_sequences(strength: impl Fn(usize) -> f64) -> Vec<SequenceWithTargets> {
+	(0..BUCKET_ROWS * BUCKETS)
+		.map(|index| SequenceWithTargets {
+			sequence_idx: index,
+			start_idx: index,
+			end_idx: index + 60,
+			sequence_data: Array2::zeros((60, 4)),
+			targets: vec![TargetData {
+				target_type: TargetType::Trade,
+				horizon: "168h".to_string(),
+				class: 0,
+				strength: strength(index),
+			}],
+		})
+		.collect()
+}
+
+fn selected_from(sequences: &[SequenceWithTargets]) -> Vec<usize> {
+	let indices: Vec<usize> = (0..sequences.len()).collect();
+	DiversitySelector::new(DiversityConfig::default())
+		.select_diverse_sequences(
+			sequences,
+			&indices,
+			TAKEN_PER_BUCKET * BUCKETS,
+			TargetType::Trade,
+			"168h",
+			&[],
+			0,
+		)
+		.unwrap()
+}
+
+#[test]
+fn rows_of_equal_strength_are_taken_evenly_over_each_time_bucket() {
+	let selected = selected_from(&one_class_sequences(|_| 0.5));
+
+	for bucket in 0..BUCKETS {
+		let inside: Vec<usize> = selected
+			.iter()
+			.filter(|&&index| index / BUCKET_ROWS == bucket)
+			.map(|index| index % BUCKET_ROWS)
+			.collect();
+		assert_eq!(inside.len(), TAKEN_PER_BUCKET);
+		// Taking the first rows of the bucket would end at row TAKEN_PER_BUCKET - 1.
+		let widest_step = BUCKET_ROWS.div_ceil(TAKEN_PER_BUCKET);
+		assert!(*inside.iter().max().unwrap() >= BUCKET_ROWS - widest_step);
+		assert!(inside.windows(2).all(|pair| pair[1] - pair[0] <= widest_step));
+	}
+}
+
+#[test]
+fn stronger_rows_are_still_taken_before_weaker_ones() {
+	let selected = selected_from(&one_class_sequences(|index| (index % BUCKET_ROWS) as f64));
+
+	assert_eq!(selected.len(), TAKEN_PER_BUCKET * BUCKETS);
+	assert!(selected
+		.iter()
+		.all(|index| index % BUCKET_ROWS >= BUCKET_ROWS - TAKEN_PER_BUCKET));
+}
+
 #[test]
 fn test_validation_gap_does_not_affect_training_balance() {
 	use std::collections::HashSet;

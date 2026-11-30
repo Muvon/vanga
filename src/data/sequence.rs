@@ -449,8 +449,11 @@ impl SequenceGenerator {
 		let normalized_columns: Result<Vec<Column>> = column_names
 			.par_iter() // ← PARALLEL PROCESSING: Each column on different thread
 			.map(|column_name| {
-				if column_name == "timestamp" || crate::features::context::is_context_column(column_name) {
-					// Timestamp stays as-is; context inputs carry the level this normalisation removes
+				if column_name == "timestamp"
+					|| crate::features::context::is_context_column(column_name)
+					|| crate::features::window_summary::is_window_summary_column(column_name)
+				{
+					// Timestamp stays as-is; unscaled inputs already carry their intended level
 					Ok(window_df.column(column_name)?.clone())
 				} else if let Ok(series) = window_df.column(column_name) {
 					if series.dtype().is_numeric() {

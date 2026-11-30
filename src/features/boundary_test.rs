@@ -2,7 +2,9 @@ use crate::config::training::{PriceLevelDefinition, PriceLevelReference, PriceLe
 use crate::data::structures::MarketDataRow;
 use crate::features::boundary::{add_boundary_features, BoundaryInputs};
 use crate::features::context::is_context_column;
-use crate::targets::calibration::{CalibratedParameters, DirectionParams, PriceLevelParams, StopLevelParams};
+use crate::targets::calibration::{
+	CalibratedParameters, DirectionParams, PriceLevelParams, StopLevelParams, TradeParams,
+};
 use crate::targets::direction::classify_direction_with_calibrated_params;
 use crate::targets::price_levels::{
 	classify_price_level_with_calibrated_params, extract_sequence_prices, get_horizon_exponential_weighted_close,
@@ -258,7 +260,23 @@ fn only_calibrated_labels_get_columns() {
 	assert_eq!(context_names(&df).len(), 4);
 	// Nothing to add is a configuration mistake, not an empty result.
 	calibrated.direction.clear();
-	assert!(boundary_columns(&bars(1.0), &calibrated).is_err());
+	let error = boundary_columns(&bars(1.0), &calibrated).unwrap_err();
+	assert!(error.to_string().contains("features.context.enabled is on"));
+}
+
+#[test]
+fn a_horizon_with_only_a_trade_label_gets_no_columns() {
+	let mut calibrated = CalibratedParameters::default();
+	calibrated.trade.insert(
+		HORIZON.to_string(),
+		TradeParams {
+			definition: Default::default(),
+			horizon_bars: HORIZON_BARS,
+			take_cut: None,
+		},
+	);
+	let df = boundary_columns(&bars(1.0), &calibrated).unwrap();
+	assert!(context_names(&df).is_empty());
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::data::structures::MarketDataRow;
 use crate::output::confidence_calculator::{ConfidenceCalculator, ConfidenceConfig};
 use crate::output::multi_target_parser::{DirectionOutput, MultiTargetParser, VolatilityOutput};
 use crate::output::structures::{
-	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, VolatilityPrediction,
+	DirectionPrediction, PredictionResult, PriceBin, PriceLevelPrediction, TradePrediction, VolatilityPrediction,
 };
 use crate::targets::PreparedTargets;
 // Import reconstruction methods from target modules
@@ -153,7 +153,7 @@ impl OutputFormatter {
 	/// This reconfigures the parser to only parse the specified targets, preventing
 	/// "out of bounds" errors when predicting with models trained on subset of targets.
 	pub fn with_target_names(mut self, target_names: &[String]) -> Self {
-		log::info!(
+		log::debug!(
 			"🎯 Configuring OutputFormatter for {} trained targets: {:?}",
 			target_names.len(),
 			target_names
@@ -575,6 +575,32 @@ impl OutputFormatter {
 				}
 			}
 
+			if let Some(trade_probabilities) = parsed_output.trade {
+				let params = self
+					.calibrated_parameters
+					.as_ref()
+					.and_then(|params| params.get_trade(horizon))
+					.ok_or_else(|| {
+						VangaError::ConfigError(format!("No saved trade parameters found for horizon: {}", horizon))
+					})?;
+				let sequence = self.sequence_ohlcv.as_deref().ok_or_else(|| {
+					VangaError::PredictionError("OHLCV sequence data not available for trade output".to_string())
+				})?;
+				let (anchor, stop_distance) = crate::targets::trade::trade_anchor_stop_distance(
+					sequence,
+					params.horizon_bars,
+					&params.definition,
+				)?;
+				let probabilities = trade_probabilities.try_into().map_err(|values: Vec<f64>| {
+					VangaError::PredictionError(format!(
+						"Expected {} trade probabilities, got {}",
+						NUM_CLASSES,
+						values.len()
+					))
+				})?;
+				result = result.with_trade(TradePrediction::new(probabilities, anchor, stop_distance, params)?);
+			}
+
 			if let Some(direction_output) = parsed_output.direction {
 				// Calculate sequence bandwidth percentage using OHLCV data with percentiles (matches training)
 				let sequence_bandwidth_percent = if let Some(ohlcv_data) = &self.sequence_ohlcv {
@@ -858,7 +884,7 @@ impl OutputFormatter {
 
 				if basic_confidence >= self.min_confidence {
 					result = result.with_confidence(basic_confidence);
-					log::info!(
+					log::debug!(
 						"ℹ️ Including prediction without complete targets for horizon {} (confidence: {:.2}%)",
 						horizon,
 						basic_confidence * 100.0

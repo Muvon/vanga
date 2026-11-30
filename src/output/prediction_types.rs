@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use super::metadata::PredictionMetadata;
 
+const PERCENT_SCALE: f64 = 100.0;
+
 /// Main prediction result structure matching ARCHITECTURE.md JSON format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PredictionResult {
@@ -34,6 +36,10 @@ pub struct PredictionResult {
 	/// Stop level predictions (if enabled) - adverse price movement boundaries
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stop_levels: Option<StopLevelPrediction>,
+
+	/// Fixed reward-to-risk trade outcome prediction
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub trade: Option<TradePrediction>,
 
 	/// Direction predictions (if enabled)
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +110,101 @@ pub struct StopLevelPrediction {
 }
 
 impl StopLevelPrediction {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TradePrices {
+	pub stop: f64,
+	pub target: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TradeTake {
+	Long,
+	Short,
+	#[serde(rename = "none")]
+	NoTrade,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TradePrediction {
+	pub probabilities: [f64; crate::config::model::NUM_CLASSES],
+	pub long_win_probability: f64,
+	pub short_win_probability: f64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub take: Option<TradeTake>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub long_cut: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub short_cut: Option<f64>,
+	pub reward_to_risk: f64,
+	pub stop_distance_percent: f64,
+	pub long: TradePrices,
+	pub short: TradePrices,
+	pub confidence: f64,
+}
+
+impl TradePrediction {
+	pub fn new(
+		probabilities: [f64; crate::config::model::NUM_CLASSES],
+		current_price: f64,
+		stop_distance: f64,
+		params: &crate::targets::calibration::TradeParams,
+	) -> crate::utils::error::Result<Self> {
+		let definition = &params.definition;
+		definition.validate()?;
+		if !current_price.is_finite() || current_price <= 0.0 || !stop_distance.is_finite() || stop_distance <= 0.0 {
+			return Err(crate::utils::error::VangaError::PredictionError(
+				"Trade output requires a finite positive current price and stop distance".to_string(),
+			));
+		}
+		if probabilities
+			.iter()
+			.any(|probability| !probability.is_finite() || *probability < 0.0)
+		{
+			return Err(crate::utils::error::VangaError::PredictionError(
+				"Trade output probabilities must be finite and non-negative".to_string(),
+			));
+		}
+		let target_distance = definition.reward_to_risk * stop_distance;
+		let max_probability = probabilities.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+		let long_win_probability = probabilities[crate::targets::trade::LONG_WIN_CLASS as usize];
+		let short_win_probability = probabilities[crate::targets::trade::SHORT_WIN_CLASS as usize];
+		let (take, long_cut, short_cut) = if let Some(cut) = params.take_cut {
+			let long_margin = long_win_probability - cut.long_cut;
+			let short_margin = short_win_probability - cut.short_cut;
+			let take = if long_margin < 0.0 && short_margin < 0.0 {
+				TradeTake::NoTrade
+			} else if long_margin >= short_margin {
+				TradeTake::Long
+			} else {
+				TradeTake::Short
+			};
+			(Some(take), Some(cut.long_cut), Some(cut.short_cut))
+		} else {
+			(None, None, None)
+		};
+		Ok(Self {
+			long_win_probability,
+			short_win_probability,
+			take,
+			long_cut,
+			short_cut,
+			probabilities,
+			reward_to_risk: definition.reward_to_risk,
+			stop_distance_percent: stop_distance * PERCENT_SCALE,
+			long: TradePrices {
+				stop: current_price * (1.0 - stop_distance),
+				target: current_price * (1.0 + target_distance),
+			},
+			short: TradePrices {
+				stop: current_price * (1.0 + stop_distance),
+				target: current_price * (1.0 - target_distance),
+			},
+			confidence: crate::output::confidence_calculator::calibrate_5_class_confidence(max_probability),
+		})
+	}
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectionPrediction {
@@ -935,6 +1036,7 @@ impl PredictionResult {
 			current_vwap_price: 0.0, // Will be updated by formatter
 			price_levels: None,
 			stop_levels: None,
+			trade: None,
 			direction: None,
 			volatility: None,
 			sentiment: None,
@@ -973,6 +1075,7 @@ impl PredictionResult {
 			current_vwap_price: 0.0, // Will be updated by formatter
 			price_levels: None,
 			stop_levels: None,
+			trade: None,
 			direction: None,
 			volatility: None,
 			sentiment: None,
@@ -1003,6 +1106,12 @@ impl PredictionResult {
 	/// Set stop level prediction
 	pub fn with_stop_levels(mut self, stop_levels: StopLevelPrediction) -> Self {
 		self.stop_levels = Some(stop_levels);
+		self
+	}
+
+	/// Set trade prediction
+	pub fn with_trade(mut self, trade: TradePrediction) -> Self {
+		self.trade = Some(trade);
 		self
 	}
 

@@ -2087,6 +2087,26 @@ pub async fn create_sequences_with_targets(
 					});
 				}
 			}
+
+			if let Some(trade_targets) = targets.trade.get(&horizon) {
+				if seq_idx < trade_targets.len() {
+					let strength = targets
+						.get_strengths(&horizon, TargetType::Trade)
+						.and_then(|strengths| strengths.get(seq_idx))
+						.copied()
+						.ok_or_else(|| {
+							VangaError::DataError(format!(
+								"Missing trade strength for sequence {seq_idx} at horizon {horizon}"
+							))
+						})?;
+					target_data_vec.push(TargetData {
+						target_type: TargetType::Trade,
+						horizon: horizon.clone(),
+						class: trade_targets[seq_idx],
+						strength,
+					});
+				}
+			}
 		}
 
 		// Extract sequence data

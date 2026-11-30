@@ -31,7 +31,7 @@ When you run VANGA, it automatically:
 
 ### **🔧 Cross-Platform Support**
 
-#### **macOS (Apple Silicon & Intel)**
+#### **macOS (Apple Silicon)**
 - Uses **Accelerate framework** for optimized linear algebra
 - Sets `VECLIB_MAXIMUM_THREADS=N` where N = number of CPU cores
 - Automatically leverages Apple's optimized BLAS/LAPACK

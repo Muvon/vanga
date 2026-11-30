@@ -79,6 +79,8 @@ pub(crate) struct ScoredRow {
 	pub ref_price: Option<f64>,
 	pub stop_price: Option<f64>,
 	pub stop_is_bullish: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub stop_distance: Option<f64>,
 	/// [low, high] prices of all five classes of the head, in class order: the price head's zones or the stop
 	/// head's adverse zones. A trade rule needs the whole distribution, not only the most likely class.
 	pub class_bands: Option<[[f64; 2]; CLASSES]>,
@@ -184,6 +186,10 @@ pub(crate) struct ConfidenceDecile {
 pub(crate) struct HeadMetrics {
 	pub n: usize,
 	pub n_no_signal: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub take_cut_long: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub take_cut_short: Option<f64>,
 	pub confusion: [[usize; CLASSES]; CLASSES],
 	pub accuracy: f64,
 	pub majority_class_baseline_accuracy: f64,
@@ -215,6 +221,23 @@ pub(crate) fn split_row(timestamps: &[DateTime<Utc>], cut: &str) -> Result<usize
 		}
 		Ok(split)
 	}
+}
+
+pub(crate) fn trade_take_quantile(scores: &[f64], take_share: f64) -> Result<f64> {
+	let minimum_rows = (1.0 / take_share).ceil() as usize;
+	if scores.len() < minimum_rows {
+		return Err(VangaError::data(format!(
+			"Trade take cut needs at least {minimum_rows} scored rows for take_share {take_share}, got {}",
+			scores.len()
+		)));
+	}
+	let mut sorted = scores.to_vec();
+	sorted.sort_by(f64::total_cmp);
+	let position = (sorted.len() - 1) as f64 * (1.0 - take_share);
+	let lower = position.floor() as usize;
+	let upper = position.ceil() as usize;
+	let fraction = position - lower as f64;
+	Ok(sorted[lower] + (sorted[upper] - sorted[lower]) * fraction)
 }
 
 fn parse_iso(value: &str) -> Result<DateTime<Utc>> {
@@ -331,6 +354,7 @@ fn head_type(name: &str) -> Result<(TargetType, &str)> {
 	let kind = match target {
 		"price_level" | "price_levels" => TargetType::PriceLevel,
 		"stop_level" | "stop_levels" => TargetType::StopLevel,
+		"trade" => TargetType::Trade,
 		"direction" => TargetType::Direction,
 		"volatility" => TargetType::Volatility,
 		"sentiment" => TargetType::Sentiment,
@@ -345,6 +369,7 @@ fn head_probabilities(parsed: &ParsedOutput, kind: TargetType) -> Result<[f64; C
 	let probs = match kind {
 		TargetType::PriceLevel => parsed.price_levels.clone(),
 		TargetType::StopLevel => parsed.stop_levels.clone(),
+		TargetType::Trade => parsed.trade.clone(),
 		TargetType::Direction => parsed.direction.as_ref().map(|p| {
 			vec![
 				p.dump_probability,
@@ -402,6 +427,7 @@ pub(crate) fn head_confidence(result: Option<&PredictionResult>, kind: TargetTyp
 	let confidence = match kind {
 		TargetType::PriceLevel => result.price_levels.as_ref().map(|p| p.confidence),
 		TargetType::StopLevel => result.stop_levels.as_ref().map(|p| p.confidence),
+		TargetType::Trade => result.trade.as_ref().map(|p| p.confidence),
 		TargetType::Direction => result.direction.as_ref().map(|p| p.confidence),
 		TargetType::Volatility => result.volatility.as_ref().map(|p| p.confidence),
 		TargetType::Sentiment => result.sentiment.as_ref().map(|p| p.confidence),
@@ -620,29 +646,24 @@ pub(crate) fn validate_cadence(
 	Ok(gaps)
 }
 
-pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
-	let config_bytes = std::fs::read(&options.config)?;
-	let config = TrainingConfig::default().with_config_from_file(&options.config)?;
-	let base = options.models_dir.join(&options.symbol);
-	// Require the modern saved contract instead of taking legacy loader defaults.
-	let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(base.with_extension("meta"))?)
-		.map_err(|e| VangaError::SerializationError(e.to_string()))?;
-	for field in [
-		"target_names",
-		"input_size",
-		"trained_horizons",
-		"training_config",
-		"calibrated_parameters",
-	] {
-		if metadata.get(field).is_none_or(serde_json::Value::is_null) {
-			return Err(VangaError::model(format!("Saved metadata missing {field}")));
-		}
-	}
-	let model = MultiTargetLSTMModel::load(&base)?;
-	let saved = model
-		.get_training_config()
-		.ok_or_else(|| VangaError::model("Missing training config"))?;
-	validate_preprocessing_config(saved, &config)?;
+pub(crate) struct HoldoutScores {
+	pub split_row: usize,
+	pub split_ts: String,
+	pub horizons: Vec<String>,
+	pub sequence_length: usize,
+	pub input_size: usize,
+	pub n_rows: usize,
+	pub heads: BTreeMap<String, Vec<ScoredRow>>,
+}
+
+pub(crate) async fn score_holdout_rows(
+	model: &MultiTargetLSTMModel,
+	saved: &TrainingConfig,
+	test_data: &Path,
+	holdout_from: &str,
+	horizons: Vec<String>,
+	symbol: &str,
+) -> Result<HoldoutScores> {
 	let calibrated = model
 		.get_calibrated_parameters()
 		.ok_or_else(|| VangaError::model("Missing saved calibration"))?;
@@ -655,22 +676,6 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	if model.models.is_empty() {
 		return Err(VangaError::model("Saved model has no heads"));
 	}
-	// The production loader permits RF fallback. Evaluation must fail on missing
-	// hybrid artifacts instead of quietly scoring a different model.
-	for (i, head) in model.models.iter().enumerate() {
-		let rf_meta = PathBuf::from(format!("{}_{}.smartcore.meta", base.display(), i));
-		if (saved.model.xgboost.enabled || rf_meta.exists())
-			&& (!rf_meta.is_file()
-				|| !PathBuf::from(format!("{}_{}.smartcore.model", base.display(), i)).is_file()
-				|| head.xgboost_model.as_ref().is_none_or(|rf| !rf.is_trained()))
-		{
-			return Err(VangaError::model(format!(
-				"Missing or invalid saved hybrid model for {}_{}",
-				base.display(),
-				i
-			)));
-		}
-	}
 	let sequence_length = model.models[0].config.sequence_length;
 	if model
 		.models
@@ -679,10 +684,6 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	{
 		return Err(VangaError::model("Saved heads have inconsistent sequence lengths"));
 	}
-	let horizons = options
-		.horizons
-		.clone()
-		.unwrap_or_else(|| model.get_trained_horizons().to_vec());
 	let mut unique = BTreeSet::new();
 	for horizon in &horizons {
 		if !model.get_trained_horizons().contains(horizon) || !unique.insert(horizon) {
@@ -695,14 +696,14 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	if horizons.is_empty() || sequence_length == 0 {
 		return Err(VangaError::model("Saved horizons and sequence length must be nonempty"));
 	}
-	let raw = DataLoader::new().load_csv(&options.test_data).await?;
+	let raw = DataLoader::new().load_csv(test_data).await?;
 	CryptoDataSchema::validate(&raw)?;
 	let original_ts = timestamps(&raw)?;
 	if original_ts.windows(2).any(|pair| pair[0] >= pair[1]) {
 		return Err(VangaError::data("CSV timestamps must be unique and chronological"));
 	}
 	// Ensure loader cleanup did not change what a CSV ROW fraction means.
-	let mut csv = csv::Reader::from_path(&options.test_data).map_err(csv_error)?;
+	let mut csv = csv::Reader::from_path(test_data).map_err(csv_error)?;
 	let timestamp_column = csv
 		.headers()
 		.map_err(csv_error)?
@@ -733,7 +734,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 			raw.height()
 		)));
 	}
-	let split = split_row(&original_ts, &options.holdout_from)?;
+	let split = split_row(&original_ts, holdout_from)?;
 	let timeframe = detect_timeframe_minutes(&raw)?;
 	let steps: Vec<usize> = horizons
 		.iter()
@@ -790,30 +791,15 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 	for (row, ts) in processed_ohlcv.iter_mut().zip(&processed_ts) {
 		row.timestamp = ts.timestamp();
 	}
-	let mut report = Evaluation {
-		meta: EvaluationMeta {
-			symbol: options.symbol.clone(),
-			run_id: options.run_id,
-			change: options.change,
-			config_sha1: sha1_hex(&config_bytes),
-			seed: config.training.seed,
-			split_row: split,
-			split_ts: iso(&original_ts[split]),
-			holdout_from: options.holdout_from,
-			horizons: horizons.clone(),
-			sequence_length,
-			input_size: model.get_input_size(),
-			n_rows: original_ts.len(),
-		},
-		heads: BTreeMap::new(),
-	};
+	let split_ts = iso(&original_ts[split]);
 	println!(
 		"📊 Split row: {} | split timestamp: {} | embargo input start >= {}",
 		split,
-		report.meta.split_ts,
+		split_ts,
 		split + sequence_length + max_h
 	);
 	let generator = SequenceGenerator::new();
+	let mut scored_heads = BTreeMap::new();
 	for (horizon, head_h) in horizons.iter().zip(steps) {
 		let starts = holdout_starts(&row_indices, split, sequence_length, max_h, head_h, &gaps)?;
 		let gap_skipped =
@@ -845,6 +831,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 		label_config.horizons = vec![horizon.clone()];
 		label_config.price_level.enabled = kinds.contains(&TargetType::PriceLevel);
 		label_config.stop_level.enabled = kinds.contains(&TargetType::StopLevel);
+		label_config.trade.enabled = kinds.contains(&TargetType::Trade);
 		label_config.direction.enabled = kinds.contains(&TargetType::Direction);
 		label_config.volatility.enabled = kinds.contains(&TargetType::Volatility);
 		label_config.sentiment.enabled = kinds.contains(&TargetType::Sentiment);
@@ -895,7 +882,7 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 				.with_calibrated_parameters(calibrated.clone());
 			let formatted = formatter.format_predictions_with_targets(
 				&predictions,
-				&options.symbol,
+				symbol,
 				horizon,
 				processed_ohlcv[end - 1].close,
 				None,
@@ -933,6 +920,21 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 					.map(|(index, _)| index)
 					.ok_or_else(|| VangaError::model("Empty probabilities"))?;
 				let action = action_prices.for_head(*kind, pred_bin)?;
+				let stop_distance = if *kind == TargetType::Trade {
+					let params = calibrated
+						.get_trade(horizon)
+						.ok_or_else(|| VangaError::model(format!("Missing saved trade parameters for {horizon}")))?;
+					Some(
+						crate::targets::trade::trade_anchor_stop_distance(
+							&processed_ohlcv[start..end],
+							params.horizon_bars,
+							&params.definition,
+						)?
+						.1,
+					)
+				} else {
+					None
+				};
 				let true_bin = *labels
 					.get_targets(horizon, *kind)
 					.and_then(|values| values.get(anchor_index))
@@ -959,15 +961,113 @@ pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
 					ref_price: action.ref_price,
 					stop_price: action.stop_price,
 					stop_is_bullish: action.stop_is_bullish,
+					stop_distance,
 					class_bands: action.class_bands,
 					opposite_side_class_bands: action.opposite_side_class_bands,
 				});
 			}
 		}
-		for ((name, kind), rows) in head_names.into_iter().zip(kinds).zip(head_rows) {
-			let metrics = compute_metrics(rows, kind == TargetType::StopLevel)?;
-			report.heads.insert(name, metrics);
+		for (name, rows) in head_names.into_iter().zip(head_rows) {
+			scored_heads.insert(name, rows);
 		}
+	}
+
+	Ok(HoldoutScores {
+		split_row: split,
+		split_ts,
+		horizons,
+		sequence_length,
+		input_size: model.get_input_size(),
+		n_rows: original_ts.len(),
+		heads: scored_heads,
+	})
+}
+
+pub async fn evaluate(options: EvaluationOptions) -> Result<()> {
+	let config_bytes = std::fs::read(&options.config)?;
+	let config = TrainingConfig::default().with_config_from_file(&options.config)?;
+	let base = options.models_dir.join(&options.symbol);
+	// Require the modern saved contract instead of taking legacy loader defaults.
+	let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(base.with_extension("meta"))?)
+		.map_err(|e| VangaError::SerializationError(e.to_string()))?;
+	for field in [
+		"target_names",
+		"input_size",
+		"trained_horizons",
+		"training_config",
+		"calibrated_parameters",
+	] {
+		if metadata.get(field).is_none_or(serde_json::Value::is_null) {
+			return Err(VangaError::model(format!("Saved metadata missing {field}")));
+		}
+	}
+	let model = MultiTargetLSTMModel::load(&base)?;
+	let saved = model
+		.get_training_config()
+		.ok_or_else(|| VangaError::model("Missing training config"))?;
+	validate_preprocessing_config(saved, &config)?;
+	let calibrated = model
+		.get_calibrated_parameters()
+		.ok_or_else(|| VangaError::model("Missing saved calibration"))?;
+	// The production loader permits RF fallback. Evaluation must fail on missing
+	// hybrid artifacts instead of quietly scoring a different model.
+	for (i, head) in model.models.iter().enumerate() {
+		let hybrid_base = format!("{}_{}", base.display(), i);
+		if (saved.model.xgboost.enabled || crate::model::xgboost::XGBoostRegressor::model_metadata_exists(&hybrid_base))
+			&& (!crate::model::xgboost::XGBoostRegressor::model_files_exist(&hybrid_base)
+				|| head.xgboost_model.as_ref().is_none_or(|rf| !rf.is_trained()))
+		{
+			return Err(VangaError::model(format!(
+				"Missing or invalid saved hybrid model for {}_{}",
+				base.display(),
+				i
+			)));
+		}
+	}
+	let horizons = options
+		.horizons
+		.clone()
+		.unwrap_or_else(|| model.get_trained_horizons().to_vec());
+	let scores = score_holdout_rows(
+		&model,
+		saved,
+		&options.test_data,
+		&options.holdout_from,
+		horizons,
+		&options.symbol,
+	)
+	.await?;
+	let mut report = Evaluation {
+		meta: EvaluationMeta {
+			symbol: options.symbol.clone(),
+			run_id: options.run_id,
+			change: options.change,
+			config_sha1: sha1_hex(&config_bytes),
+			seed: config.training.seed,
+			split_row: scores.split_row,
+			split_ts: scores.split_ts,
+			holdout_from: options.holdout_from,
+			horizons: scores.horizons,
+			sequence_length: scores.sequence_length,
+			input_size: scores.input_size,
+			n_rows: scores.n_rows,
+		},
+		heads: BTreeMap::new(),
+	};
+	for (name, rows) in scores.heads {
+		let (kind, horizon) = head_type(&name)?;
+		let mut metrics = compute_metrics(rows, kind == TargetType::StopLevel)?;
+		if kind == TargetType::Trade {
+			if let Some(cut) = calibrated
+				.get_trade(horizon)
+				.ok_or_else(|| VangaError::model(format!("Missing saved trade parameters for {horizon}")))?
+				.take_cut
+			{
+				metrics.take_cut_long = Some(cut.long_cut);
+				metrics.take_cut_short = Some(cut.short_cut);
+			}
+		}
+		report.heads.insert(name, metrics);
 	}
 	print_report(&report);
 	let json = serde_json::to_vec_pretty(&report).map_err(|e| VangaError::SerializationError(e.to_string()))?;
@@ -1061,6 +1161,8 @@ pub(crate) fn compute_metrics(rows: Vec<ScoredRow>, stop: bool) -> Result<HeadMe
 	Ok(HeadMetrics {
 		n,
 		n_no_signal: rows.iter().filter(|row| row.no_signal).count(),
+		take_cut_long: None,
+		take_cut_short: None,
 		confusion,
 		accuracy: correct as f64 / n as f64,
 		majority_class_baseline_accuracy: majority as f64 / n as f64,

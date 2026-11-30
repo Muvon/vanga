@@ -14,6 +14,8 @@ pub struct OutputSegments {
 	pub price_levels: Option<(usize, usize)>,
 	/// Stop levels segment: (start_idx, end_idx)
 	pub stop_levels: Option<(usize, usize)>,
+	/// Trade segment: (start_idx, end_idx)
+	pub trade: Option<(usize, usize)>,
 	/// Direction segment: (start_idx, end_idx)
 	pub direction: Option<(usize, usize)>,
 	/// Volatility segment: (start_idx, end_idx)
@@ -31,13 +33,13 @@ impl Default for OutputSegments {
 }
 
 impl OutputSegments {
-	/// Create output segments for always-enabled 6 targets with NUM_CLASSES=5 each
+	/// Create legacy default segments; optional trade heads are configured from saved target names.
 	pub fn new() -> Self {
-		// All targets are always enabled with NUM_CLASSES=5 each
-		// Total output size: 6 targets * 5 classes = 30
+		// Preserve the existing six-head layout when callers do not supply target names.
 		Self {
-			price_levels: Some((0, NUM_CLASSES)),                 // 0-4
-			stop_levels: Some((NUM_CLASSES, NUM_CLASSES * 2)),    // 5-9
+			price_levels: Some((0, NUM_CLASSES)),              // 0-4
+			stop_levels: Some((NUM_CLASSES, NUM_CLASSES * 2)), // 5-9
+			trade: None,
 			direction: Some((NUM_CLASSES * 2, NUM_CLASSES * 3)),  // 10-14
 			volatility: Some((NUM_CLASSES * 3, NUM_CLASSES * 4)), // 15-19
 			sentiment: Some((NUM_CLASSES * 4, NUM_CLASSES * 5)),  // 20-24
@@ -67,6 +69,7 @@ impl OutputSegments {
 		let mut segments = Self {
 			price_levels: None,
 			stop_levels: None,
+			trade: None,
 			direction: None,
 			volatility: None,
 			sentiment: None,
@@ -94,6 +97,9 @@ impl OutputSegments {
 				"stop_levels" | "stop_level" => {
 					segments.stop_levels = Some((start, end));
 				}
+				"trade" => {
+					segments.trade = Some((start, end));
+				}
 				"direction" => {
 					segments.direction = Some((start, end));
 				}
@@ -116,10 +122,11 @@ impl OutputSegments {
 		}
 
 		log::debug!(
-            "Created OutputSegments from {} target names: price_levels={:?}, stop_levels={:?}, direction={:?}, volatility={:?}, sentiment={:?}, volume={:?}",
+			"Created OutputSegments from {} target names: price_levels={:?}, stop_levels={:?}, trade={:?}, direction={:?}, volatility={:?}, sentiment={:?}, volume={:?}",
             target_names.len(),
             segments.price_levels,
             segments.stop_levels,
+			segments.trade,
             segments.direction,
             segments.volatility,
             segments.sentiment,
@@ -157,7 +164,7 @@ impl MultiTargetParser {
 	/// Parser configured to only parse the specified targets
 	pub fn with_target_names(target_names: &[String]) -> Self {
 		let segments = OutputSegments::from_target_names(target_names);
-		log::info!(
+		log::debug!(
 			"🎯 Created MultiTargetParser for {} trained targets: {:?}",
 			target_names.len(),
 			target_names
@@ -187,6 +194,15 @@ impl MultiTargetParser {
 			// Reuse price_levels parser
 			} else {
 				log::warn!("Stop levels segment out of bounds: {} > {}", end, raw_output.len());
+			}
+		}
+
+		if let Some((start, end)) = self.segments.trade {
+			if end <= raw_output.len() {
+				let trade_logits = raw_output.slice(s![start..end]);
+				parsed.trade = Some(self.parse_price_levels(&trade_logits)?);
+			} else {
+				log::warn!("Trade segment out of bounds: {} > {}", end, raw_output.len());
 			}
 		}
 
@@ -376,6 +392,9 @@ pub struct ParsedOutput {
 	/// Stop level probabilities (if enabled)
 	pub stop_levels: Option<Vec<f64>>,
 
+	/// Trade outcome probabilities (if enabled)
+	pub trade: Option<Vec<f64>>,
+
 	/// Direction probabilities (if enabled) - 5-class system
 	pub direction: Option<DirectionOutput>,
 
@@ -400,6 +419,7 @@ impl ParsedOutput {
 		Self {
 			price_levels: None,
 			stop_levels: None,
+			trade: None,
 			direction: None,
 			volatility: None,
 			sentiment: None,

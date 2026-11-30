@@ -10,6 +10,7 @@ pub mod ta_helpers;
 pub mod technical;
 pub mod validation;
 pub mod volatility;
+pub mod window_summary;
 
 // Test modules
 #[cfg(test)]
@@ -32,6 +33,8 @@ mod ta_tests;
 mod technical_math_test;
 #[cfg(test)]
 mod technical_test;
+#[cfg(test)]
+mod window_summary_test;
 
 use crate::config::FeatureConfig;
 use crate::utils::error::Result;

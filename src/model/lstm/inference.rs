@@ -460,7 +460,8 @@ impl LSTMModel {
 	}
 
 	/// The vector the tree model reads. With context columns it is the last step of
-	/// the input: every window-normalised column and the context columns. The trees
+	/// the input. When window summaries are present, only context and window summary
+	/// columns are kept. The trees
 	/// do not read the recurrent state then: it was fitted on the rows the trees train
 	/// on, so trees that read it learn its memorised part and are overconfident on new
 	/// rows. Context columns alone are not enough: the price and direction labels are
@@ -471,15 +472,21 @@ impl LSTMModel {
 	/// every batch until the final cat. Without it each stored batch pins a full
 	/// [batch, seq_len, hidden] graph and the run goes out of memory.
 	fn tree_features(&self, sequences: &Tensor) -> Result<Tensor> {
-		if self.context_input_indices.is_empty() {
+		if self.tree_input_indices.is_empty() && self.context_input_indices.is_empty() {
 			return Ok(self.forward_features(sequences, false)?.detach());
 		}
 		let seq_len = sequences.dim(1)?;
-		Ok(sequences.narrow(1, seq_len - 1, 1)?.squeeze(1)?.contiguous()?)
+		let last_step = sequences.narrow(1, seq_len - 1, 1)?.squeeze(1)?.contiguous()?;
+		if self.tree_input_indices.is_empty() {
+			return Ok(last_step);
+		}
+		let indices: Vec<u32> = self.tree_input_indices.iter().map(|&index| index as u32).collect();
+		let index_tensor = Tensor::from_vec(indices, self.tree_input_indices.len(), sequences.device())?;
+		Ok(last_step.index_select(&index_tensor, 1)?.contiguous()?)
 	}
 
 	pub async fn predict(&self, sequences: &Array3<f64>) -> Result<Array2<f64>> {
-		log::info!("Making predictions with LSTM model");
+		log::debug!("Making predictions with LSTM model");
 
 		// Check if network is trained - SAME logic as original
 		if !self.trained {
@@ -585,12 +592,12 @@ impl LSTMModel {
 
 		// Hybrid Prediction: Use XGBoost if available, otherwise pure LSTM
 		let predictions_tensor = if let Some(xgb_model) = &self.xgboost_model {
-			log::info!("🔄 Using hybrid LSTM+XGBoost prediction (as per paper)");
+			log::debug!("🔄 Using hybrid LSTM+XGBoost prediction (as per paper)");
 
 			// Extract LSTM features (hidden state z)
 			// Equation (8): z = h_n ∈ ℝ^k
 			let lstm_features = self.extract_lstm_features(&input_tensor)?;
-			log::info!(
+			log::debug!(
 				"📊 [LSTM] Extracted latent vector z = h_n with shape {:?}",
 				lstm_features.shape()
 			);
@@ -599,9 +606,9 @@ impl LSTMModel {
 
 			// XGBoost prediction: ŷ = f(z)
 			// Equation (9): ŷ = f(z) = Σ f_m(z)
-			log::info!("🎯 [XGBoost] Computing predictions ŷ = f(z) from LSTM features");
+			log::debug!("🎯 [XGBoost] Computing predictions ŷ = f(z) from LSTM features");
 			let xgb_predictions = xgb_model.predict(&lstm_features)?;
-			log::info!(
+			log::debug!(
 				"📊 [XGBoost] Final predictions ŷ with shape {:?}",
 				xgb_predictions.shape()
 			);
@@ -670,6 +677,7 @@ impl LSTMModel {
 						predictions_tensor
 					}
 				}
+				TargetType::Trade => predictions_tensor,
 				TargetType::Direction => {
 					// For Direction: Keep multi-class probabilities (don't convert to indices)
 					let tensor_shape = predictions_tensor.shape();
@@ -1172,7 +1180,7 @@ impl LSTMModel {
 		let xgb_scaled = xgb_predictions.mul(&xgb_weight_tensor)?;
 		let combined = lstm_scaled.add(&xgb_scaled)?;
 
-		log::info!(
+		log::debug!(
 			"🎯 Blended predictions: {:.0}% LSTM + {:.0}% XGBoost (improves stability)",
 			lstm_weight * 100.0,
 			xgb_weight * 100.0
@@ -1204,12 +1212,14 @@ mod tests {
 		// Create XGBoost config with custom feature_dim
 		let xgb_config = XGBoostConfig {
 			enabled: true,
-			pool_data: Vec::new(),
+			pool_symbols: Vec::new(),
+			fit_recency: false,
 			feature_dim: 256, // Custom value different from default
 			n_estimators: 100,
 			max_depth: 6,
 			objective: "RandomForest".to_string(),
 			eval_metric: "multiclass_accuracy".to_string(),
+			boosted: Default::default(),
 			save_feature_importance: true,
 			importance_method: "permutation".to_string(),
 			lstm_blend_weight: 0.2,

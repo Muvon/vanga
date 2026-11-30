@@ -29,6 +29,8 @@ pub struct ParameterCalibrator {
 	pub(super) price_level_definition: crate::config::training::PriceLevelDefinition,
 	enabled_stop_level: bool,
 	pub(super) stop_level_definition: crate::config::training::StopLevelDefinition,
+	enabled_trade: bool,
+	trade_definition: crate::config::training::TradeDefinition,
 	pub(super) regime_window_bars: Option<usize>,
 	enabled_direction: bool,
 	enabled_volatility: bool,
@@ -129,6 +131,8 @@ impl ParameterCalibrator {
 			price_level_definition: targets_config.price_level_definition,
 			enabled_stop_level: targets_config.stop_level,
 			stop_level_definition: targets_config.stop_level_definition,
+			enabled_trade: targets_config.trade,
+			trade_definition: targets_config.trade_definition,
 			regime_window_bars: None,
 			enabled_direction: targets_config.direction,
 			enabled_volatility: targets_config.volatility,
@@ -149,6 +153,8 @@ impl ParameterCalibrator {
 			price_level_definition: targets_config.price_level_definition,
 			enabled_stop_level: targets_config.stop_level,
 			stop_level_definition: targets_config.stop_level_definition,
+			enabled_trade: targets_config.trade,
+			trade_definition: targets_config.trade_definition,
 			regime_window_bars: None,
 			enabled_direction: targets_config.direction,
 			enabled_volatility: targets_config.volatility,
@@ -184,6 +190,8 @@ impl ParameterCalibrator {
 			price_level_definition: Default::default(),
 			enabled_stop_level: true,
 			stop_level_definition: Default::default(),
+			enabled_trade: false,
+			trade_definition: Default::default(),
 			regime_window_bars: None,
 			enabled_direction: true,
 			enabled_volatility: true,
@@ -205,6 +213,8 @@ impl ParameterCalibrator {
 			price_level_definition: Default::default(),
 			enabled_stop_level: true,
 			stop_level_definition: Default::default(),
+			enabled_trade: false,
+			trade_definition: Default::default(),
 			regime_window_bars: None,
 			enabled_direction: true,
 			enabled_volatility: true,
@@ -225,6 +235,8 @@ impl ParameterCalibrator {
 			price_level_definition: Default::default(),
 			enabled_stop_level: true,
 			stop_level_definition: Default::default(),
+			enabled_trade: false,
+			trade_definition: Default::default(),
 			regime_window_bars: None,
 			enabled_direction: true,
 			enabled_volatility: true,
@@ -753,6 +765,19 @@ impl ParameterCalibrator {
 		let mut direction_params = std::collections::HashMap::new();
 		let mut price_level_params = std::collections::HashMap::new();
 		let mut stop_level_params = std::collections::HashMap::new();
+		let mut trade_params = std::collections::HashMap::new();
+		if self.enabled_trade {
+			for horizon in horizons {
+				trade_params.insert(
+					horizon.clone(),
+					TradeParams {
+						definition: self.trade_definition,
+						horizon_bars: crate::utils::parser::parse_horizon_to_steps(horizon, timeframe_minutes)?,
+						take_cut: None,
+					},
+				);
+			}
+		}
 		let mut volatility_params = std::collections::HashMap::new();
 		let mut sentiment_params = std::collections::HashMap::new();
 		let mut volume_params = std::collections::HashMap::new();
@@ -837,6 +862,7 @@ impl ParameterCalibrator {
 			direction: direction_params,
 			price_levels: price_level_params,
 			stop_levels: stop_level_params,
+			trade: trade_params,
 			volatility: volatility_params,
 			sentiment: sentiment_params,
 			volume: volume_params,
@@ -862,6 +888,8 @@ impl Default for ParameterCalibrator {
 			price_level_definition: Default::default(),
 			enabled_stop_level: true,
 			stop_level_definition: Default::default(),
+			enabled_trade: false,
+			trade_definition: Default::default(),
 			regime_window_bars: None,
 			enabled_direction: true,
 			enabled_volatility: true,

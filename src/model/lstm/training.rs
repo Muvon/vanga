@@ -8,7 +8,7 @@
 //! - Gradient flow monitoring and validation
 
 use super::config::{LSTMModel, OptimizerWrapper};
-use super::ForestPool;
+use super::{ForestInputs, ForestPool, ForestPoolKind};
 
 use crate::targets::TargetType;
 use crate::utils::diagnostics::TrainingDiagnostics;
@@ -44,6 +44,190 @@ const PROBABILITY_FLOOR: f64 = 1e-12;
 /// a leaf keeps about as many rows as the configured depth gives on this symbol's rows alone.
 pub(crate) fn pooled_forest_depth(configured_depth: usize, own_rows: usize, total_rows: usize) -> usize {
 	configured_depth + (total_rows as f64 / own_rows as f64).log2().ceil() as usize
+}
+
+/// Which rows the trees train on: whether the own balanced rows go in front of the pool's rows, and how many of
+/// the training rows are the own symbol's and how many other symbols'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForestTrainingLayout {
+	pub prepend_balanced_own_rows: bool,
+	pub own_rows: usize,
+	pub other_rows: usize,
+}
+
+pub(crate) fn forest_training_layout(
+	balanced_own_rows: usize,
+	forest_pool: Option<&ForestPool>,
+) -> Result<ForestTrainingLayout> {
+	match forest_pool.map(|pool| (pool, pool.kind)) {
+		Some((pool, ForestPoolKind::OtherSymbolsBalanced)) => Ok(ForestTrainingLayout {
+			prepend_balanced_own_rows: true,
+			own_rows: balanced_own_rows,
+			other_rows: pool.inputs.nrows(),
+		}),
+		Some((pool, ForestPoolKind::EveryRow { own_training_rows, .. })) => {
+			if own_training_rows == 0 || own_training_rows > pool.inputs.nrows() {
+				return Err(VangaError::DataError(format!(
+					"Every-row forest pool has {} own training rows in {} total rows",
+					own_training_rows,
+					pool.inputs.nrows()
+				)));
+			}
+			Ok(ForestTrainingLayout {
+				prepend_balanced_own_rows: false,
+				own_rows: own_training_rows,
+				other_rows: pool.inputs.nrows() - own_training_rows,
+			})
+		}
+		None => Ok(ForestTrainingLayout {
+			prepend_balanced_own_rows: true,
+			own_rows: balanced_own_rows,
+			other_rows: 0,
+		}),
+	}
+}
+
+/// Rows the forest keeps for one half-life, as indices into the inputs. A row's chance to stay halves with every
+/// half-life of age behind the newest row: it survives when its uniform draw divided by that weight is below
+/// one. Every class then keeps as many rows as its smallest class has survivors, the lowest ratios first, so
+/// the result stays class-balanced and holds no row twice. The same draws serve every half-life, so two
+/// candidates differ by the half-life alone and not by a new lottery.
+pub(crate) fn thin_forest_rows(
+	anchor_times: &[i64],
+	classes: &[usize],
+	uniform_draws: &[f64],
+	newest: i64,
+	half_life: f64,
+	num_classes: usize,
+) -> Result<Vec<usize>> {
+	if anchor_times.len() != classes.len() || anchor_times.len() != uniform_draws.len() {
+		return Err(VangaError::DataError(format!(
+			"Forest recency inputs have different lengths: times={}, classes={}, draws={}",
+			anchor_times.len(),
+			classes.len(),
+			uniform_draws.len()
+		)));
+	}
+	if half_life.is_nan() || half_life <= 0.0 {
+		return Err(VangaError::ConfigError(format!(
+			"Forest recency half-life must be positive, got {half_life}"
+		)));
+	}
+	if num_classes == 0 {
+		return Err(VangaError::ConfigError(
+			"Forest recency thinning needs at least one class".to_string(),
+		));
+	}
+	let mut survivors = vec![Vec::new(); num_classes];
+	for (index, ((&timestamp, &class), &draw)) in anchor_times.iter().zip(classes).zip(uniform_draws).enumerate() {
+		if class >= num_classes {
+			return Err(VangaError::DataError(format!(
+				"Forest target class {class} is outside 0..{num_classes}"
+			)));
+		}
+		if !(0.0..1.0).contains(&draw) {
+			return Err(VangaError::DataError(format!(
+				"Forest recency draw must be in [0, 1), got {draw}"
+			)));
+		}
+		let weight = 0.5f64.powf((newest - timestamp) as f64 / half_life);
+		let ratio = draw / weight;
+		if ratio < 1.0 {
+			survivors[class].push((index, ratio));
+		}
+	}
+	let rows_per_class = survivors
+		.iter()
+		.map(Vec::len)
+		.min()
+		.ok_or_else(|| VangaError::DataError("Forest recency thinning found no classes".to_string()))?;
+	if rows_per_class == 0 {
+		return Ok(Vec::new());
+	}
+	let mut kept = Vec::with_capacity(rows_per_class * num_classes);
+	for class_rows in &mut survivors {
+		class_rows.sort_by(|left, right| left.1.total_cmp(&right.1));
+		kept.extend(class_rows.iter().take(rows_per_class).map(|(index, _)| *index));
+	}
+	kept.sort_unstable();
+	Ok(kept)
+}
+
+/// Mean over rows of the squared distance between the forecast distribution and the one-hot true class
+/// (`probabilities` is row-major, `num_classes` values per row). Lower is better. A proper scoring rule that
+/// needs no probability floor.
+pub(crate) fn multiclass_brier_score(probabilities: &[f64], true_classes: &[usize], num_classes: usize) -> Result<f64> {
+	if num_classes == 0 || probabilities.len() != true_classes.len() * num_classes {
+		return Err(VangaError::DataError(format!(
+			"Brier score shape mismatch: {} probabilities, {} rows, {} classes",
+			probabilities.len(),
+			true_classes.len(),
+			num_classes
+		)));
+	}
+	if true_classes.is_empty() {
+		return Err(VangaError::DataError(
+			"Brier score needs at least one validation row".to_string(),
+		));
+	}
+	let mut total = 0.0;
+	for (row, &true_class) in true_classes.iter().enumerate() {
+		if true_class >= num_classes {
+			return Err(VangaError::DataError(format!(
+				"Brier score target class {true_class} is outside 0..{num_classes}"
+			)));
+		}
+		for class in 0..num_classes {
+			let expected = if class == true_class { 1.0 } else { 0.0 };
+			let probability = probabilities[row * num_classes + class];
+			if !probability.is_finite() {
+				return Err(VangaError::DataError(format!(
+					"Brier score probability at row {row}, class {class} is not finite"
+				)));
+			}
+			let error = probability - expected;
+			total += error * error;
+		}
+	}
+	Ok(total / true_classes.len() as f64)
+}
+
+/// Class of every target row: the label itself for one-column targets, the largest column otherwise.
+fn forest_target_classes(targets: &Array2<f64>) -> Result<Vec<usize>> {
+	if targets.ncols() == 0 {
+		return Err(VangaError::DataError(
+			"Forest targets need at least one column".to_string(),
+		));
+	}
+	targets
+		.outer_iter()
+		.enumerate()
+		.map(|(row_index, row)| {
+			if row.len() == 1 {
+				let label = row[0];
+				if !label.is_finite() || label.fract() != 0.0 || label < 0.0 {
+					return Err(VangaError::DataError(format!(
+						"Forest target row {row_index} has invalid class label {label}"
+					)));
+				}
+				return Ok(label as usize);
+			}
+			let mut best_class = 0;
+			let mut best_value = f64::NEG_INFINITY;
+			for (class, &value) in row.iter().enumerate() {
+				if !value.is_finite() {
+					return Err(VangaError::DataError(format!(
+						"Forest target row {row_index} contains a non-finite value"
+					)));
+				}
+				if value > best_value {
+					best_class = class;
+					best_value = value;
+				}
+			}
+			Ok(best_class)
+		})
+		.collect()
 }
 
 /// Unified ReduceOnPlateau scheduler with proper state management.
@@ -522,7 +706,7 @@ impl LSTMModel {
 		// Optional pre-split validation data (prevents data leakage)
 		val_sequences: Option<&Array3<f64>>,
 		val_targets: Option<&Array2<f64>>,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
 		let total_samples = sequences.shape()[0];
 
@@ -1596,6 +1780,7 @@ impl LSTMModel {
 					match target_type {
 						TargetType::PriceLevel
 						| TargetType::StopLevel
+						| TargetType::Trade
 						| TargetType::Direction
 						| TargetType::Volatility
 						| TargetType::Sentiment
@@ -1905,6 +2090,7 @@ impl LSTMModel {
 				match target_type {
 					TargetType::PriceLevel
 					| TargetType::StopLevel
+					| TargetType::Trade
 					| TargetType::Direction
 					| TargetType::Volatility
 					| TargetType::Sentiment
@@ -1978,26 +2164,11 @@ impl LSTMModel {
 		// Phase 2: XGBoost Training (NEW)
 		if config.model.xgboost.enabled {
 			log::info!("🔄 Starting XGBoost hybrid training phase...");
-			self.train_xgboost_phase(sequences, targets, config, val_sequences, val_targets, forest_pool)
+			self.train_xgboost_phase(sequences, targets, config, val_sequences, val_targets, forest_inputs)
 				.await?;
 		}
 
-		// POST-HOC CALIBRATION (Temperature Scaling + Bias Correction)
-		// CRITICAL: This must happen AFTER training completes, never during training
-		// Research: Guo et al. 2017, ICLR 2025 - calibration is post-processing
-		if self.bias_correction_config.use_ensemble_calibration || self.bias_corrector.is_some() {
-			if let (Some(val_seq), Some(val_tgt)) = (val_sequences, val_targets) {
-				log::info!("🌡️ Applying POST-HOC calibration (temperature scaling + bias correction)...");
-				log::info!("   📚 Research: Calibration optimized on validation set AFTER training");
-
-				self.calibrate_ensemble_post_training(val_seq, val_tgt)?;
-
-				log::info!("✅ POST-HOC calibration complete - applied during inference only");
-			} else {
-				log::warn!("⚠️ Post-hoc calibration enabled but no validation data available");
-				log::warn!("   Calibration requires a validation set for post-hoc optimization");
-			}
-		}
+		self.calibrate_after_training(val_sequences, val_targets)?;
 
 		// CRITICAL: Store optimizer state for next window/continuation
 		// This preserves momentum/velocity for incremental training
@@ -2753,13 +2924,32 @@ impl LSTMModel {
 		config: &crate::config::TrainingConfig,
 		val_sequences: Option<&Array3<f64>>,
 		val_targets: Option<&Array2<f64>>,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
-		if forest_pool.is_some() && self.context_input_indices.is_empty() {
+		let forest_pool = forest_inputs.and_then(|inputs| inputs.pool.as_ref());
+		if config.model.xgboost.fit_recency
+			&& forest_pool.is_some_and(|pool| matches!(pool.kind, ForestPoolKind::EveryRow { .. }))
+		{
 			return Err(VangaError::ConfigError(
-				"model.xgboost.pool_data requires features.context.enabled because pooled rows carry the last input step, not LSTM hidden states"
-					.to_string(),
+				concat!(
+					"model.xgboost.fit_recency cannot be used with an every-row forest pool because its thinning ",
+					"re-balances the classes, the opposite of training on every row"
+				)
+				.to_string(),
 			));
+		}
+		if forest_pool.is_some() && self.context_input_indices.is_empty() {
+			let message = match forest_pool.map(|pool| pool.kind) {
+				Some(ForestPoolKind::EveryRow { .. }) => concat!(
+					"Every-row trade forest training requires features.context.enabled because its rows carry the ",
+					"last input step, not LSTM hidden states"
+				),
+				_ => concat!(
+					"model.xgboost.pool_symbols requires features.context.enabled because pooled rows carry the last ",
+					"input step, not LSTM hidden states"
+				),
+			};
+			return Err(VangaError::ConfigError(message.to_string()));
 		}
 		// Store validation data for evaluation if provided
 		if let Some(val_seq) = val_sequences {
@@ -2850,8 +3040,11 @@ impl LSTMModel {
 
 		// Convert targets to tensor
 		let targets_tensor = self.convert_targets_to_tensor(targets)?;
-		let own_rows = lstm_features.dim(0)?;
-		let (forest_features, forest_targets, pooled_rows) = if let Some(pool) = forest_pool {
+		let balanced_own_rows = lstm_features.dim(0)?;
+		let training_layout = forest_training_layout(balanced_own_rows, forest_pool)?;
+		let tree_own_rows = training_layout.own_rows;
+		let pooled_rows = training_layout.other_rows;
+		let (forest_features, forest_targets) = if let Some(pool) = forest_pool {
 			let own_feature_width = lstm_features.dim(1)?;
 			if pool.inputs.ncols() != own_feature_width {
 				return Err(VangaError::ModelError(format!(
@@ -2867,13 +3060,23 @@ impl LSTMModel {
 			)?
 			.to_dtype(lstm_features.dtype())?;
 			let pool_targets = self.convert_targets_to_tensor(&pool.targets)?;
-			(
-				Tensor::cat(&[&lstm_features, &pool_features], 0)?.contiguous()?,
-				Tensor::cat(&[&targets_tensor, &pool_targets], 0)?.contiguous()?,
-				pool.inputs.nrows(),
-			)
+			if pool_targets.dim(1)? != targets_tensor.dim(1)? {
+				return Err(VangaError::ModelError(format!(
+					"Forest pool target width mismatch: own targets have {}, pool targets have {}",
+					targets_tensor.dim(1)?,
+					pool_targets.dim(1)?
+				)));
+			}
+			if training_layout.prepend_balanced_own_rows {
+				(
+					Tensor::cat(&[&lstm_features, &pool_features], 0)?.contiguous()?,
+					Tensor::cat(&[&targets_tensor, &pool_targets], 0)?.contiguous()?,
+				)
+			} else {
+				(pool_features, pool_targets)
+			}
 		} else {
-			(lstm_features.clone(), targets_tensor.clone(), 0)
+			(lstm_features.clone(), targets_tensor.clone())
 		};
 
 		// Determine XGBoost objective and metric based on target type
@@ -2882,13 +3085,6 @@ impl LSTMModel {
 		// Use the actual LSTM feature dimension (hidden state size)
 		let actual_feature_dim = lstm_features.dim(1)?;
 		xgb_config.feature_dim = actual_feature_dim;
-		xgb_config.max_depth = pooled_forest_depth(xgb_config.max_depth, own_rows, own_rows + pooled_rows);
-		log::info!(
-			"🌲 Forest training rows: own={}, pooled={}, max_depth={}",
-			own_rows,
-			pooled_rows,
-			xgb_config.max_depth
-		);
 		log::info!(
 			"📊 XGBoost feature_dim = {} (LSTM hidden state dimension)",
 			actual_feature_dim
@@ -2896,7 +3092,9 @@ impl LSTMModel {
 
 		if let Some((target_name, target_type)) = &self.target_context {
 			let num_classes = targets.shape()[1];
-			xgb_config.objective = crate::model::xgboost::get_objective_for_target(target_name, num_classes);
+			if xgb_config.objective != "BoostedTrees" {
+				xgb_config.objective = crate::model::xgboost::get_objective_for_target(target_name, num_classes);
+			}
 			xgb_config.eval_metric = crate::model::xgboost::get_eval_metric_for_target(target_name, num_classes);
 
 			log::info!(
@@ -2914,12 +3112,6 @@ impl LSTMModel {
 			self.xgboost_model = None; // Clear old model
 		}
 
-		// Create XGBoost regressor
-		let mut xgb_regressor = crate::model::xgboost::XGBoostRegressor::new(xgb_config, self.device.clone());
-		if let Some(backend) = xgb_regressor.get_backend() {
-			backend.set_seed(config.training.seed);
-		}
-
 		// Generate validation LSTM features if validation data is available
 		let val_lstm_features = if let Some(val_seqs) = val_sequences {
 			log::info!("🎯 Generating validation LSTM features for XGBoost accuracy calculation");
@@ -2934,6 +3126,117 @@ impl LSTMModel {
 		} else {
 			None
 		};
+		let balanced_own_validation_rows = match (&val_lstm_features, &val_targets_tensor) {
+			(Some(features), Some(_)) => features.dim(0)?,
+			_ => 0,
+		};
+		let mut tree_own_validation_rows = balanced_own_validation_rows;
+		let mut pooled_validation_rows = 0;
+		// Without own validation sequences the trees get no validation rows from the own symbol, targets included.
+		let own_validation = match &val_lstm_features {
+			Some(_) => (val_lstm_features.clone(), val_targets_tensor.clone()),
+			None => (None, None),
+		};
+		let (tree_val_features, tree_val_targets) = if let Some(pool) = forest_pool {
+			match pool.kind {
+				ForestPoolKind::EveryRow {
+					own_validation_rows, ..
+				} => {
+					if pool.validation_inputs.nrows() == 0 {
+						return Err(VangaError::ModelError(
+							"Every-row forest pool requires validation rows".to_string(),
+						));
+					}
+					if own_validation_rows == 0 || own_validation_rows > pool.validation_inputs.nrows() {
+						return Err(VangaError::ModelError(format!(
+							"Every-row forest pool has {} own validation rows in {} total rows",
+							own_validation_rows,
+							pool.validation_inputs.nrows()
+						)));
+					}
+					if pool.validation_inputs.ncols() != lstm_features.dim(1)? {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation input width mismatch: tree features have {}, pool inputs have {}",
+							lstm_features.dim(1)?,
+							pool.validation_inputs.ncols()
+						)));
+					}
+					if pool.validation_inputs.nrows() != pool.validation_targets.nrows() {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation row mismatch: {} inputs, {} targets",
+							pool.validation_inputs.nrows(),
+							pool.validation_targets.nrows()
+						)));
+					}
+					if pool.validation_targets.ncols() != targets_tensor.dim(1)? {
+						return Err(VangaError::ModelError(format!(
+							"Forest pool validation target width mismatch: tree targets have {}, pool targets have {}",
+							targets_tensor.dim(1)?,
+							pool.validation_targets.ncols()
+						)));
+					}
+					let pool_features = Tensor::from_vec(
+						pool.validation_inputs.iter().copied().collect::<Vec<_>>(),
+						pool.validation_inputs.dim(),
+						lstm_features.device(),
+					)?
+					.to_dtype(lstm_features.dtype())?;
+					let pool_targets = self.convert_targets_to_tensor(&pool.validation_targets)?;
+					tree_own_validation_rows = own_validation_rows;
+					pooled_validation_rows = pool.validation_inputs.nrows() - own_validation_rows;
+					(Some(pool_features), Some(pool_targets))
+				}
+				ForestPoolKind::OtherSymbolsBalanced => match (&val_lstm_features, &val_targets_tensor) {
+					(Some(own_features), Some(own_targets)) => {
+						if pool.validation_inputs.ncols() != own_features.dim(1)? {
+							return Err(VangaError::ModelError(format!(
+									"Forest pool validation input width mismatch: own tree features have {}, pool inputs have {}",
+									own_features.dim(1)?,
+									pool.validation_inputs.ncols()
+								)));
+						}
+						if pool.validation_inputs.nrows() != pool.validation_targets.nrows() {
+							return Err(VangaError::ModelError(format!(
+								"Forest pool validation row mismatch: {} inputs, {} targets",
+								pool.validation_inputs.nrows(),
+								pool.validation_targets.nrows()
+							)));
+						}
+						if pool.validation_targets.ncols() != own_targets.dim(1)? {
+							return Err(VangaError::ModelError(format!(
+									"Forest pool validation target width mismatch: own targets have {}, pool targets have {}",
+									own_targets.dim(1)?,
+									pool.validation_targets.ncols()
+								)));
+						}
+						if pool.validation_inputs.nrows() == 0 {
+							(Some(own_features.clone()), Some(own_targets.clone()))
+						} else {
+							let pool_features = Tensor::from_vec(
+								pool.validation_inputs.iter().copied().collect::<Vec<_>>(),
+								pool.validation_inputs.dim(),
+								lstm_features.device(),
+							)?
+							.to_dtype(lstm_features.dtype())?;
+							let pool_targets = self.convert_targets_to_tensor(&pool.validation_targets)?;
+							pooled_validation_rows = pool.validation_inputs.nrows();
+							(
+								Some(Tensor::cat(&[own_features, &pool_features], 0)?.contiguous()?),
+								Some(Tensor::cat(&[own_targets, &pool_targets], 0)?.contiguous()?),
+							)
+						}
+					}
+					_ => own_validation,
+				},
+			}
+		} else {
+			own_validation
+		};
+		log::info!(
+			"🌲 Tree validation rows: own={}, pooled={}",
+			tree_own_validation_rows,
+			pooled_validation_rows
+		);
 
 		// Train XGBoost model on LSTM features as per paper
 		// Equation (9): ŷ = f(z) = Σ f_m(z) where z is LSTM hidden state
@@ -2943,13 +3246,168 @@ impl LSTMModel {
 		log::info!("   • Output: Predictions ŷ ∈ ℝ^(N×5)");
 		log::info!("   • Ordinal-aware: Using trading penalty matrix for 5-class problems");
 
-		// Pass validation data to XGBoost for proper accuracy calculation
-		xgb_regressor.train(
-			&forest_features,
-			&forest_targets,
-			val_lstm_features.as_ref(),
-			val_targets_tensor.as_ref(),
-		)?;
+		let configured_depth = xgb_config.max_depth;
+		// Depth follows the rows a forest is given against this symbol's full row count, so a leaf holds about as
+		// many rows whether the forest trains on pooled rows, on rows thinned by age, or on both.
+		let train_regressor = |features: &Tensor, candidate_targets: &Tensor, candidate_rows: usize| {
+			let mut candidate_config = xgb_config.clone();
+			candidate_config.max_depth = pooled_forest_depth(configured_depth, tree_own_rows, candidate_rows);
+			let mut regressor = crate::model::xgboost::XGBoostRegressor::new(candidate_config, self.device.clone());
+			regressor.set_seed(config.training.seed);
+			if self
+				.target_context
+				.as_ref()
+				.is_some_and(|(_, target_type)| *target_type == TargetType::Trade)
+			{
+				regressor.set_class_groups(crate::targets::trade::TRADE_CLASS_GROUPS);
+			}
+			regressor.train(
+				features,
+				candidate_targets,
+				tree_val_features.as_ref(),
+				tree_val_targets.as_ref(),
+			)?;
+			Ok::<_, VangaError>(regressor)
+		};
+
+		let xgb_regressor = if config.model.xgboost.fit_recency {
+			let inputs = forest_inputs.ok_or_else(|| {
+				VangaError::ConfigError(
+					"model.xgboost.fit_recency needs forest inputs with row anchor times".to_string(),
+				)
+			})?;
+			let val_features = val_lstm_features.as_ref().ok_or_else(|| {
+				VangaError::ConfigError("model.xgboost.fit_recency needs validation sequences".to_string())
+			})?;
+			let validation_targets = val_targets.ok_or_else(|| {
+				VangaError::ConfigError("model.xgboost.fit_recency needs validation targets".to_string())
+			})?;
+			if inputs.own_anchor_times.len() != tree_own_rows {
+				return Err(VangaError::DataError(format!(
+					"Forest own anchor-time count {} does not match {} forest rows",
+					inputs.own_anchor_times.len(),
+					tree_own_rows
+				)));
+			}
+			let pool_anchor_times = match &inputs.pool {
+				Some(pool) => pool.anchor_times.as_slice(),
+				None => &[],
+			};
+			if pool_anchor_times.len() != pooled_rows {
+				return Err(VangaError::DataError(format!(
+					"Forest pool anchor-time count {} does not match {} pooled rows",
+					pool_anchor_times.len(),
+					pooled_rows
+				)));
+			}
+			let anchor_times: Vec<i64> = inputs
+				.own_anchor_times
+				.iter()
+				.chain(pool_anchor_times)
+				.copied()
+				.collect();
+			let oldest = anchor_times.iter().copied().min().ok_or_else(|| {
+				VangaError::DataError("Forest recency fitting needs at least one anchor time".to_string())
+			})?;
+			let newest = anchor_times.iter().copied().max().ok_or_else(|| {
+				VangaError::DataError("Forest recency fitting needs at least one anchor time".to_string())
+			})?;
+			let span = newest.checked_sub(oldest).filter(|span| *span > 0).ok_or_else(|| {
+				VangaError::DataError(format!(
+					"Forest recency fitting needs a positive anchor-time span, got oldest={oldest}, newest={newest}"
+				))
+			})?;
+			let mut classes = forest_target_classes(targets)?;
+			if let Some(pool) = forest_pool {
+				classes.extend(forest_target_classes(&pool.targets)?);
+			}
+			if classes.len() != anchor_times.len() {
+				return Err(VangaError::DataError(format!(
+					"Forest recency class count {} does not match {} anchor times",
+					classes.len(),
+					anchor_times.len()
+				)));
+			}
+			let validation_classes = forest_target_classes(validation_targets)?;
+			let score = |regressor: &crate::model::xgboost::XGBoostRegressor| -> Result<f64> {
+				let rows = regressor.predict(val_features)?.to_vec2::<f32>()?;
+				let probabilities = rows.into_iter().flatten().map(f64::from).collect::<Vec<_>>();
+				multiclass_brier_score(&probabilities, &validation_classes, crate::config::model::NUM_CLASSES)
+			};
+			let mut best_regressor = train_regressor(&forest_features, &forest_targets, tree_own_rows + pooled_rows)?;
+			let mut best_score = score(&best_regressor)?;
+			let mut best_half_life = f64::INFINITY;
+			log::info!(
+				"🌲 Forest recency candidate: half-life={} seconds, own rows={}, pooled rows={}, validation Brier={:.6}",
+				best_half_life,
+				tree_own_rows,
+				pooled_rows,
+				best_score
+			);
+
+			use rand::{Rng, SeedableRng};
+			let mut rng = rand::rngs::StdRng::seed_from_u64(config.training.seed);
+			let uniform_draws = (0..anchor_times.len()).map(|_| rng.random::<f64>()).collect::<Vec<_>>();
+			let mut half_life = span as f64;
+			loop {
+				let kept = thin_forest_rows(
+					&anchor_times,
+					&classes,
+					&uniform_draws,
+					newest,
+					half_life,
+					crate::config::model::NUM_CLASSES,
+				)?;
+				let candidate_own_rows = kept.iter().filter(|&&index| index < tree_own_rows).count();
+				if kept.is_empty() || candidate_own_rows == 0 {
+					break;
+				}
+				let indices = kept
+					.iter()
+					.map(|&index| {
+						u32::try_from(index)
+							.map_err(|_| VangaError::DataError(format!("Forest row index {index} exceeds u32")))
+					})
+					.collect::<Result<Vec<_>>>()?;
+				let index_tensor = Tensor::from_vec(indices, kept.len(), forest_features.device())?;
+				let candidate_features = forest_features.index_select(&index_tensor, 0)?.contiguous()?;
+				let candidate_targets = forest_targets.index_select(&index_tensor, 0)?.contiguous()?;
+				let candidate = train_regressor(&candidate_features, &candidate_targets, kept.len())?;
+				let candidate_score = score(&candidate)?;
+				let candidate_pooled_rows = kept.len() - candidate_own_rows;
+				log::info!(
+					"🌲 Forest recency candidate: half-life={} seconds, own rows={}, pooled rows={}, validation Brier={:.6}",
+					half_life,
+					candidate_own_rows,
+					candidate_pooled_rows,
+					candidate_score
+				);
+				if candidate_score < best_score {
+					best_regressor = candidate;
+					best_score = candidate_score;
+					best_half_life = half_life;
+					half_life *= 0.5;
+				} else {
+					break;
+				}
+			}
+			log::info!(
+				"🌲 Forest recency choice: half-life={} seconds, validation Brier={:.6}",
+				best_half_life,
+				best_score
+			);
+			best_regressor
+		} else {
+			let total_rows = tree_own_rows + pooled_rows;
+			let regressor = train_regressor(&forest_features, &forest_targets, total_rows)?;
+			log::info!(
+				"🌲 Forest training rows: own={}, pooled={}, max_depth={}",
+				tree_own_rows,
+				pooled_rows,
+				pooled_forest_depth(configured_depth, tree_own_rows, total_rows)
+			);
+			regressor
+		};
 
 		// CRITICAL FIX: Calculate ordinal loss on XGBoost PREDICTIONS, not LSTM features
 		// Following paper equations: z = h_n (eq 8), ŷ = f(z) (eq 9), loss on ŷ
@@ -3387,6 +3845,29 @@ impl LSTMModel {
 		log::debug!("   Predicted frequencies: {:?}", predicted_frequencies);
 		log::debug!("   Actual frequencies: {:?}", actual_frequencies);
 
+		Ok(())
+	}
+
+	/// Fits the post-hoc calibration (temperature, blend weight, bias correction) on validation rows. It runs
+	/// after training completes, never during it: validation rows would otherwise leak into the training signal
+	/// (Guo et al. 2017). A refitted forest needs it again, because the blend weight and the bias correction are
+	/// fitted on that forest's votes.
+	pub(crate) fn calibrate_after_training(
+		&mut self,
+		val_sequences: Option<&Array3<f64>>,
+		val_targets: Option<&Array2<f64>>,
+	) -> Result<()> {
+		if self.bias_correction_config.use_ensemble_calibration || self.bias_corrector.is_some() {
+			if let (Some(val_seq), Some(val_tgt)) = (val_sequences, val_targets) {
+				log::info!("🌡️ Applying POST-HOC calibration (temperature scaling + bias correction)...");
+				log::info!("   📚 Research: Calibration optimized on validation set AFTER training");
+				self.calibrate_ensemble_post_training(val_seq, val_tgt)?;
+				log::info!("✅ POST-HOC calibration complete - applied during inference only");
+			} else {
+				log::warn!("⚠️ Post-hoc calibration enabled but no validation data available");
+				log::warn!("   Calibration requires a validation set for post-hoc optimization");
+			}
+		}
 		Ok(())
 	}
 

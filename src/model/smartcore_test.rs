@@ -6,7 +6,7 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use crate::config::model::XGBoostConfig;
-use crate::model::smartcore_backend::SmartCoreRegressor;
+use crate::model::smartcore_backend::{SmartCoreRegressor, SMARTCORE_MODEL_SUFFIX};
 use crate::model::xgboost::XGBoostRegressor;
 use crate::utils::error::Result;
 
@@ -394,7 +394,7 @@ fn random_forest_uses_the_training_seed() {
 		model.train(&features, &targets, None, None).unwrap();
 		let path = directory.path().join(format!("rf_{run}"));
 		model.save_model(path.to_str().unwrap()).unwrap();
-		artifacts.push(std::fs::read(format!("{}.smartcore.model", path.display())).unwrap());
+		artifacts.push(std::fs::read(format!("{}{}", path.display(), SMARTCORE_MODEL_SUFFIX)).unwrap());
 	}
 	assert_eq!(artifacts[0], artifacts[1]);
 	assert_ne!(artifacts[0], artifacts[2]);

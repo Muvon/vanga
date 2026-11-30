@@ -1842,6 +1842,7 @@ impl TrainingConfig {
 				log::info!("📋 Loaded targets configuration from file");
 				log::info!("   - price_level: {}", self.targets.price_level);
 				log::info!("   - stop_level: {}", self.targets.stop_level);
+				log::info!("   - trade: {}", self.targets.trade);
 				log::info!("   - direction: {}", self.targets.direction);
 				log::info!("   - volatility: {}", self.targets.volatility);
 				log::info!("   - sentiment: {}", self.targets.sentiment);
@@ -2031,6 +2032,52 @@ pub struct StopLevelDefinition {
 	pub side: StopLevelSide,
 }
 
+pub const DEFAULT_TRADE_REWARD_TO_RISK: f64 = 3.0;
+pub const DEFAULT_TRADE_STOP_MOVES: f64 = 1.0 / 3.0;
+pub const DEFAULT_TRADE_TAKE_SHARE: f64 = 0.02;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TradeDefinition {
+	pub reward_to_risk: f64,
+	pub stop_moves: f64,
+	pub take_share: f64,
+}
+
+impl Default for TradeDefinition {
+	fn default() -> Self {
+		Self {
+			reward_to_risk: DEFAULT_TRADE_REWARD_TO_RISK,
+			stop_moves: DEFAULT_TRADE_STOP_MOVES,
+			take_share: DEFAULT_TRADE_TAKE_SHARE,
+		}
+	}
+}
+
+impl TradeDefinition {
+	pub fn validate(&self) -> Result<()> {
+		if !self.reward_to_risk.is_finite() || self.reward_to_risk <= 0.0 {
+			return Err(VangaError::ConfigError(format!(
+				"trade reward_to_risk must be finite and positive, got: {}",
+				self.reward_to_risk
+			)));
+		}
+		if !self.stop_moves.is_finite() || self.stop_moves <= 0.0 {
+			return Err(VangaError::ConfigError(format!(
+				"trade stop_moves must be finite and positive, got: {}",
+				self.stop_moves
+			)));
+		}
+		if !self.take_share.is_finite() || self.take_share <= 0.0 || self.take_share >= 1.0 {
+			return Err(VangaError::ConfigError(format!(
+				"trade take_share must be finite and strictly between 0 and 1, got: {}",
+				self.take_share
+			)));
+		}
+		Ok(())
+	}
+}
+
 impl StopLevelDefinition {
 	pub fn uses_anchor_volatility(&self) -> Result<bool> {
 		match (self.reference, self.scale, self.side) {
@@ -2066,6 +2113,32 @@ enum StopLevelSetting {
 	},
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TradeSetting {
+	Enabled(bool),
+	Definition {
+		#[serde(default = "trade_enabled_by_default", skip_serializing_if = "price_level_is_enabled")]
+		enabled: bool,
+		#[serde(flatten)]
+		definition: TradeDefinition,
+	},
+}
+
+impl Default for TradeSetting {
+	fn default() -> Self {
+		Self::Enabled(false)
+	}
+}
+
+fn trade_setting_is_default(value: &TradeSetting) -> bool {
+	matches!(value, TradeSetting::Enabled(false))
+}
+
+fn trade_enabled_by_default() -> bool {
+	true
+}
+
 // Preserve existing boolean TOMLs and metadata, while accepting
 // [model.targets.price_level] reference = "anchor_close", scale = "volatility".
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2094,6 +2167,8 @@ fn price_level_is_enabled(value: &bool) -> bool {
 struct TargetsConfigWire {
 	price_level: PriceLevelSetting,
 	stop_level: StopLevelSetting,
+	#[serde(default, skip_serializing_if = "trade_setting_is_default")]
+	trade: TradeSetting,
 	direction: bool,
 	volatility: bool,
 	sentiment: bool,
@@ -2118,11 +2193,20 @@ impl TryFrom<TargetsConfigWire> for TargetsConfig {
 				(enabled, definition)
 			}
 		};
+		let (trade, trade_definition) = match value.trade {
+			TradeSetting::Enabled(enabled) => (enabled, TradeDefinition::default()),
+			TradeSetting::Definition { enabled, definition } => {
+				definition.validate()?;
+				(enabled, definition)
+			}
+		};
 		Ok(Self {
 			price_level,
 			price_level_definition,
 			stop_level,
 			stop_level_definition,
+			trade,
+			trade_definition,
 			direction: value.direction,
 			volatility: value.volatility,
 			sentiment: value.sentiment,
@@ -2149,9 +2233,18 @@ impl From<TargetsConfig> for TargetsConfigWire {
 				definition: value.stop_level_definition,
 			}
 		};
+		let trade = if value.trade_definition == TradeDefinition::default() {
+			TradeSetting::Enabled(value.trade)
+		} else {
+			TradeSetting::Definition {
+				enabled: value.trade,
+				definition: value.trade_definition,
+			}
+		};
 		Self {
 			price_level,
 			stop_level,
+			trade,
 			direction: value.direction,
 			volatility: value.volatility,
 			sentiment: value.sentiment,
@@ -2175,6 +2268,11 @@ pub struct TargetsConfig {
 
 	pub stop_level_definition: StopLevelDefinition,
 
+	/// Enable fixed reward-to-risk trade outcome targets
+	pub trade: bool,
+
+	pub trade_definition: TradeDefinition,
+
 	/// Enable direction targets (directional movement classification)
 	pub direction: bool,
 
@@ -2195,6 +2293,8 @@ impl Default for TargetsConfig {
 			price_level_definition: PriceLevelDefinition::default(),
 			stop_level: true,
 			stop_level_definition: StopLevelDefinition::default(),
+			trade: false,
+			trade_definition: TradeDefinition::default(),
 			direction: true,
 			volatility: true,
 			sentiment: true,
@@ -2208,8 +2308,10 @@ impl TargetsConfig {
 	pub fn validate(&self) -> Result<()> {
 		self.price_level_definition.uses_anchor_volatility()?;
 		self.stop_level_definition.uses_anchor_volatility()?;
+		self.trade_definition.validate()?;
 		if !self.price_level
 			&& !self.stop_level
+			&& !self.trade
 			&& !self.direction
 			&& !self.volatility
 			&& !self.sentiment
@@ -2230,6 +2332,9 @@ impl TargetsConfig {
 		}
 		if self.stop_level {
 			enabled.push("stop_level");
+		}
+		if self.trade {
+			enabled.push("trade");
 		}
 		if self.direction {
 			enabled.push("direction");
@@ -2253,6 +2358,9 @@ impl TargetsConfig {
 			count += 1;
 		}
 		if self.stop_level {
+			count += 1;
+		}
+		if self.trade {
 			count += 1;
 		}
 		if self.direction {

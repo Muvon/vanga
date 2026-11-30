@@ -70,16 +70,30 @@
 //! - **Better representation**: Validation covers early, middle, and late patterns in each window
 
 use crate::config::TrainingConfig;
-use crate::data::DataPipeline;
-use crate::model::lstm::ForestPool;
+use crate::data::{DataPipeline, TradeForestRows};
+use crate::model::lstm::{ForestInputs, ForestPool, ForestPoolKind};
 use crate::model::multi_target::{MultiTargetLSTMModel, TrainingContext};
 use crate::targets::{PreparedTargets, TargetType};
 use crate::utils::error::{Result, VangaError};
+use crate::utils::file_discovery;
 use ndarray::{Array2, Axis};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SECONDS_PER_MINUTE: usize = 60;
+const ADAPTIVE_CALIBRATION_SEQUENCE_LENGTH: usize = 60;
+
+/// Sequence length the label thresholds are calibrated with. A range uses its middle; an adaptive length has
+/// no value before the data is analysed, so calibration uses a fixed one.
+fn calibration_sequence_length(config: &TrainingConfig) -> usize {
+	match &config.model.sequence_length {
+		crate::config::model::SequenceLengthConfig::Fixed(length) => *length as usize,
+		crate::config::model::SequenceLengthConfig::Auto { min_length, max_length } => {
+			((min_length + max_length) / 2) as usize
+		}
+		crate::config::model::SequenceLengthConfig::Adaptive => ADAPTIVE_CALIBRATION_SEQUENCE_LENGTH,
+	}
+}
 
 /// Other symbols' training files must describe the same input columns, in the same order, as this symbol's.
 pub(super) fn validate_pool_feature_names(
@@ -103,20 +117,40 @@ fn anchor_time(sequence_index: (usize, usize), row_timestamps: &[i64]) -> i64 {
 	row_timestamps[sequence_index.1 - 1]
 }
 
-/// Rows of another symbol's training sequences whose label and validation gap end before this symbol's first
-/// validation anchor: the purge this symbol's own training rows get, so no pooled hour reaches into the
-/// validation period and the market move of those hours cannot leak into the blend fit.
+fn first_validation_anchor(window: &crate::data::TrainingWindow, row_timestamps: &[i64]) -> Option<i64> {
+	window
+		.val_data
+		.sequence_indices
+		.iter()
+		.map(|index| anchor_time(*index, row_timestamps))
+		.min()
+}
+
+/// Anchor times of the first and the last validation sequence of a window, both inclusive.
+fn validation_span(window: &crate::data::TrainingWindow, row_timestamps: &[i64]) -> Option<(i64, i64)> {
+	let last_anchor = window
+		.val_data
+		.sequence_indices
+		.iter()
+		.map(|index| anchor_time(*index, row_timestamps))
+		.max()?;
+	Some((first_validation_anchor(window, row_timestamps)?, last_anchor))
+}
+
+/// Rows and anchor times of another symbol's training sequences whose label and validation gap end before this
+/// symbol's first validation anchor: the purge this symbol's own training rows get, so no pooled hour reaches
+/// into the validation period and the market move of those hours cannot leak into the blend fit.
 pub(super) fn pool_rows_before_validation(
 	pool_sequence_indices: &[(usize, usize)],
 	pool_row_timestamps: &[i64],
 	first_validation_anchor: i64,
 	purge_seconds: i64,
-) -> Result<Vec<usize>> {
-	let kept: Vec<usize> = pool_sequence_indices
+) -> Result<Vec<(usize, i64)>> {
+	let kept: Vec<(usize, i64)> = pool_sequence_indices
 		.iter()
 		.enumerate()
 		.filter(|(_, index)| anchor_time(**index, pool_row_timestamps) + purge_seconds < first_validation_anchor)
-		.map(|(row, _)| row)
+		.map(|(row, index)| (row, anchor_time(*index, pool_row_timestamps)))
 		.collect();
 	if kept.is_empty() {
 		return Err(VangaError::DataError(format!(
@@ -127,12 +161,315 @@ pub(super) fn pool_rows_before_validation(
 	Ok(kept)
 }
 
-fn concatenate_forest_pools(pools: &[ForestPool]) -> Result<ForestPool> {
-	let inputs = ndarray::concatenate(Axis(0), &pools.iter().map(|pool| pool.inputs.view()).collect::<Vec<_>>())
-		.map_err(|error| VangaError::DataError(format!("Failed to concatenate forest pool inputs: {}", error)))?;
-	let targets = ndarray::concatenate(Axis(0), &pools.iter().map(|pool| pool.targets.view()).collect::<Vec<_>>())
-		.map_err(|error| VangaError::DataError(format!("Failed to concatenate forest pool targets: {}", error)))?;
-	Ok(ForestPool { inputs, targets })
+/// Whose rows an every-row pool part holds: the own symbol's part records its row counts, so the training phase
+/// knows how many leading rows of the joined pool are the model's own.
+#[derive(Clone, Copy)]
+pub(super) enum EveryRowPoolSource {
+	OwnSymbol,
+	OtherSymbol,
+}
+
+/// One symbol's part of the trade target's forest pool, from every labelled row of that symbol: training rows end
+/// before the own symbol's first validation anchor minus the purge, validation rows lie inside the own symbol's
+/// validation span (both anchors inclusive).
+pub(super) fn every_row_forest_pool(
+	rows: &TradeForestRows,
+	row_timestamps: &[i64],
+	first_validation_anchor: i64,
+	last_validation_anchor: i64,
+	purge_seconds: i64,
+	tree_input_indices: &[usize],
+	source: EveryRowPoolSource,
+) -> Result<ForestPool> {
+	if first_validation_anchor > last_validation_anchor {
+		return Err(VangaError::DataError(format!(
+			"Forest validation span starts at {} after it ends at {}",
+			first_validation_anchor, last_validation_anchor
+		)));
+	}
+	if rows.sequence_indices.len() != rows.inputs.nrows() || rows.sequence_indices.len() != rows.targets.nrows() {
+		return Err(VangaError::DataError(format!(
+			"Trade forest rows are misaligned: {} indices, {} inputs, {} targets",
+			rows.sequence_indices.len(),
+			rows.inputs.nrows(),
+			rows.targets.nrows()
+		)));
+	}
+	if rows.targets.ncols() != 1 {
+		return Err(VangaError::DataError(format!(
+			"Trade forest targets must have one column, got {}",
+			rows.targets.ncols()
+		)));
+	}
+	let input_columns: Vec<usize> = if tree_input_indices.is_empty() {
+		(0..rows.inputs.ncols()).collect()
+	} else if let Some(index) = tree_input_indices.iter().find(|index| **index >= rows.inputs.ncols()) {
+		return Err(VangaError::DataError(format!(
+			"Trade forest input column {} is outside {} columns",
+			index,
+			rows.inputs.ncols()
+		)));
+	} else {
+		tree_input_indices.to_vec()
+	};
+	let kept = pool_rows_before_validation(
+		&rows.sequence_indices,
+		row_timestamps,
+		first_validation_anchor,
+		purge_seconds,
+	)?;
+	let training_rows: Vec<usize> = kept.iter().map(|(row, _)| *row).collect();
+	let validation_rows: Vec<usize> = rows
+		.sequence_indices
+		.iter()
+		.enumerate()
+		.filter(|(_, index)| {
+			let timestamp = anchor_time(**index, row_timestamps);
+			(first_validation_anchor..=last_validation_anchor).contains(&timestamp)
+		})
+		.map(|(row, _)| row)
+		.collect();
+	let selected_inputs = rows.inputs.select(Axis(1), &input_columns);
+	let inputs = selected_inputs.select(Axis(0), &training_rows);
+	let validation_inputs = selected_inputs.select(Axis(0), &validation_rows);
+	let targets = rows.targets.select(Axis(0), &training_rows);
+	let validation_targets = rows.targets.select(Axis(0), &validation_rows);
+	let anchor_times = kept.iter().map(|(_, timestamp)| *timestamp).collect();
+	let kind = match source {
+		EveryRowPoolSource::OwnSymbol => ForestPoolKind::EveryRow {
+			own_training_rows: training_rows.len(),
+			own_validation_rows: validation_rows.len(),
+		},
+		EveryRowPoolSource::OtherSymbol => ForestPoolKind::EveryRow {
+			own_training_rows: 0,
+			own_validation_rows: 0,
+		},
+	};
+	Ok(ForestPool {
+		inputs,
+		targets,
+		validation_inputs,
+		validation_targets,
+		anchor_times,
+		kind,
+	})
+}
+
+fn first_validation_anchor_of_last_window(
+	target_windows: &crate::data::TargetSpecificWindows,
+	horizon: &str,
+) -> Result<i64> {
+	let window = target_windows
+		.windows_by_target
+		.get(&(TargetType::Trade, horizon.to_string()))
+		.and_then(|windows| windows.last())
+		.ok_or_else(|| VangaError::data(format!("Missing last trade training window for {horizon}")))?;
+	first_validation_anchor(window, &target_windows.row_timestamps).ok_or_else(|| {
+		VangaError::data(format!(
+			"Last trade training window has no validation anchors for {horizon}"
+		))
+	})
+}
+
+/// Training files of `model.xgboost.pool_symbols`: `<SYMBOL>.csv` in the directory of this symbol's own data file,
+/// the layout batch training reads. One directory holds every symbol's rows of the same training period.
+pub(super) fn pool_data_paths(config: &TrainingConfig) -> Result<Vec<PathBuf>> {
+	let pool_symbols = &config.model.xgboost.pool_symbols;
+	if pool_symbols.is_empty() {
+		return Ok(Vec::new());
+	}
+	let data_directory = match config.data_path.parent() {
+		Some(parent) if !parent.as_os_str().is_empty() => parent,
+		_ => Path::new("."),
+	};
+	let mut paths = Vec::with_capacity(pool_symbols.len());
+	for (symbol, path) in file_discovery::resolve_multi_symbol_data_paths(data_directory, pool_symbols)? {
+		if symbol == config.symbol || path == config.data_path {
+			return Err(VangaError::ConfigError(format!(
+				"model.xgboost.pool_symbols lists {symbol}, the symbol being trained"
+			)));
+		}
+		paths.push(path);
+	}
+	Ok(paths)
+}
+
+async fn fit_trade_take_cuts(
+	model: &mut MultiTargetLSTMModel,
+	target_windows: &crate::data::TargetSpecificWindows,
+	config: &TrainingConfig,
+) -> Result<()> {
+	let trade_horizons: BTreeSet<String> = model
+		.get_target_names()
+		.iter()
+		.filter_map(|name| name.strip_prefix("trade_").map(str::to_string))
+		.collect();
+	if trade_horizons.is_empty() {
+		return Ok(());
+	}
+
+	let mut calibrated = model
+		.get_calibrated_parameters()
+		.ok_or_else(|| VangaError::model("Model missing calibrated parameters for trade take cuts"))?
+		.clone();
+	let mut data_paths = vec![config.data_path.clone()];
+	data_paths.extend(pool_data_paths(config)?);
+
+	for horizon in trade_horizons {
+		let take_share = config.targets.trade_definition.take_share;
+		let validation_anchor = first_validation_anchor_of_last_window(target_windows, &horizon)?;
+		let holdout_from = chrono::DateTime::from_timestamp(validation_anchor, 0)
+			.ok_or_else(|| VangaError::data(format!("Invalid validation anchor timestamp {validation_anchor}")))?
+			.to_rfc3339();
+		let head_name = format!("trade_{horizon}");
+		let mut long_scores = Vec::new();
+		let mut short_scores = Vec::new();
+		for data_path in &data_paths {
+			let mut scores = crate::api::evaluator::score_holdout_rows(
+				model,
+				config,
+				data_path,
+				&holdout_from,
+				vec![horizon.clone()],
+				&config.symbol,
+			)
+			.await?;
+			let rows = scores.heads.remove(&head_name).ok_or_else(|| {
+				VangaError::model(format!(
+					"Trade take scoring did not return {head_name} for {}",
+					data_path.display()
+				))
+			})?;
+			long_scores.extend(
+				rows.iter()
+					.map(|row| row.probs[crate::targets::trade::LONG_WIN_CLASS as usize]),
+			);
+			short_scores.extend(
+				rows.iter()
+					.map(|row| row.probs[crate::targets::trade::SHORT_WIN_CLASS as usize]),
+			);
+		}
+
+		let long_cut = crate::api::evaluator::trade_take_quantile(&long_scores, take_share)?;
+		let short_cut = crate::api::evaluator::trade_take_quantile(&short_scores, take_share)?;
+		let row_count = long_scores.len();
+		let params = calibrated
+			.trade
+			.get_mut(&horizon)
+			.ok_or_else(|| VangaError::model(format!("Missing saved trade parameters for {horizon}")))?;
+		params.definition.take_share = take_share;
+		params.take_cut = Some(crate::targets::calibration::TradeTakeCut {
+			long_cut,
+			short_cut,
+			row_count,
+		});
+		log::info!(
+			"Trade take cut {horizon}: rows={row_count}, files={}, long_cut={long_cut:.6}, short_cut={short_cut:.6}",
+			data_paths.len()
+		);
+	}
+
+	model.set_calibrated_parameters(calibrated);
+	Ok(())
+}
+
+pub(super) fn concatenate_forest_pools(pools: &[ForestPool]) -> Result<ForestPool> {
+	let first = pools
+		.first()
+		.ok_or_else(|| VangaError::DataError("Cannot concatenate an empty forest pool list".to_string()))?;
+	let kind = match first.kind {
+		ForestPoolKind::OtherSymbolsBalanced => {
+			if pools
+				.iter()
+				.any(|pool| pool.kind != ForestPoolKind::OtherSymbolsBalanced)
+			{
+				return Err(VangaError::DataError(
+					"Cannot concatenate balanced and every-row forest pools".to_string(),
+				));
+			}
+			ForestPoolKind::OtherSymbolsBalanced
+		}
+		ForestPoolKind::EveryRow {
+			own_training_rows,
+			own_validation_rows,
+		} => {
+			if own_training_rows == 0 || own_validation_rows == 0 {
+				return Err(VangaError::DataError(
+					"Every-row forest pool must start with the own symbol's training and validation rows".to_string(),
+				));
+			}
+			if own_training_rows > first.inputs.nrows() || own_validation_rows > first.validation_inputs.nrows() {
+				return Err(VangaError::DataError(
+					"Every-row forest pool own row counts exceed its leading arrays".to_string(),
+				));
+			}
+			for pool in &pools[1..] {
+				match pool.kind {
+					ForestPoolKind::EveryRow {
+						own_training_rows: 0,
+						own_validation_rows: 0,
+					} => {}
+					_ => {
+						return Err(VangaError::DataError(
+							"Every-row forest pool must keep the own symbol first".to_string(),
+						))
+					}
+				}
+			}
+			ForestPoolKind::EveryRow {
+				own_training_rows,
+				own_validation_rows,
+			}
+		}
+	};
+	let inputs = ndarray::concatenate(
+		Axis(0),
+		&pools.iter().map(|pool| pool.inputs.view()).collect::<Vec<_>>(),
+	)
+	.map_err(|error| VangaError::DataError(format!("Failed to concatenate forest pool inputs: {}", error)))?;
+	let targets = ndarray::concatenate(
+		Axis(0),
+		&pools.iter().map(|pool| pool.targets.view()).collect::<Vec<_>>(),
+	)
+	.map_err(|error| VangaError::DataError(format!("Failed to concatenate forest pool targets: {}", error)))?;
+	let validation_inputs = ndarray::concatenate(
+		Axis(0),
+		&pools
+			.iter()
+			.map(|pool| pool.validation_inputs.view())
+			.collect::<Vec<_>>(),
+	)
+	.map_err(|error| {
+		VangaError::DataError(format!(
+			"Failed to concatenate forest pool validation inputs: {}",
+			error
+		))
+	})?;
+	let validation_targets = ndarray::concatenate(
+		Axis(0),
+		&pools
+			.iter()
+			.map(|pool| pool.validation_targets.view())
+			.collect::<Vec<_>>(),
+	)
+	.map_err(|error| {
+		VangaError::DataError(format!(
+			"Failed to concatenate forest pool validation targets: {}",
+			error
+		))
+	})?;
+	let anchor_times = pools
+		.iter()
+		.flat_map(|pool| pool.anchor_times.iter().copied())
+		.collect();
+	Ok(ForestPool {
+		inputs,
+		targets,
+		validation_inputs,
+		validation_targets,
+		anchor_times,
+		kind,
+	})
 }
 
 pub(super) fn minimum_target_sample_count(counts: &[usize]) -> Option<usize> {
@@ -231,6 +568,7 @@ fn validate_prepared_targets_balance(targets: &PreparedTargets, data_name: &str)
 	let target_types = [
 		(TargetType::PriceLevel, "Price Level"),
 		(TargetType::StopLevel, "Stop Level"),
+		(TargetType::Trade, "Trade"),
 		(TargetType::Direction, "Direction"),
 		(TargetType::Volatility, "Volatility"),
 		(TargetType::Sentiment, "Sentiment"),
@@ -462,6 +800,349 @@ impl ModelTrainer {
 		}
 	}
 
+	/// Forest rows keyed by target, horizon and window. Balanced heads keep own anchors and optional other-symbol
+	/// rows; trade carries every labelled row including the own symbol. Full and forest-only training share this.
+	async fn build_forest_inputs(
+		&self,
+		target_windows: &crate::data::TargetSpecificWindows,
+		config: &TrainingConfig,
+		timeframe_minutes: usize,
+		sequence_length: usize,
+	) -> Result<HashMap<(TargetType, String, usize), ForestInputs>> {
+		let trade_every_rows = config.targets.trade && config.model.xgboost.enabled;
+		if trade_every_rows && config.model.xgboost.objective != "BoostedTrees" {
+			return Err(VangaError::ConfigError(
+				crate::model::xgboost::TRADE_REQUIRES_BOOSTED_TREES.to_string(),
+			));
+		}
+		if !config.model.xgboost.pool_symbols.is_empty() && config.continue_training {
+			return Err(VangaError::ConfigError(
+				"model.xgboost.pool_symbols cannot be used with continue_training".to_string(),
+			));
+		}
+		if config.model.xgboost.fit_recency && config.continue_training {
+			return Err(VangaError::ConfigError(
+				"model.xgboost.fit_recency cannot be used with continue_training".to_string(),
+			));
+		}
+		let pool_paths = pool_data_paths(config)?;
+
+		if pool_paths.is_empty() && !config.model.xgboost.fit_recency && !trade_every_rows {
+			return Ok(HashMap::new());
+		}
+
+		let mut forest_inputs = HashMap::new();
+		for ((target_type, horizon), windows) in &target_windows.windows_by_target {
+			for (window_index, window) in windows.iter().enumerate() {
+				let own_anchor_times = window
+					.train_data
+					.sequence_indices
+					.iter()
+					.map(|index| anchor_time(*index, &target_windows.row_timestamps))
+					.collect();
+				forest_inputs.insert(
+					(*target_type, horizon.clone(), window_index),
+					ForestInputs {
+						own_anchor_times,
+						pool: None,
+					},
+				);
+			}
+		}
+
+		if pool_paths.is_empty() && !trade_every_rows {
+			return Ok(forest_inputs);
+		}
+
+		let max_horizon_steps = config
+			.horizons
+			.iter()
+			.map(|horizon| crate::utils::parser::parse_horizon_to_steps(horizon, timeframe_minutes))
+			.collect::<Result<Vec<_>>>()?
+			.into_iter()
+			.max()
+			.ok_or_else(|| VangaError::ConfigError("Forest pooling requires at least one horizon".to_string()))?;
+		let validation_gap_steps = if config.training.validation_gap.is_empty() {
+			0
+		} else {
+			crate::utils::parser::parse_horizon_to_steps(&config.training.validation_gap, timeframe_minutes)?
+		};
+		let purge_seconds =
+			((max_horizon_steps + validation_gap_steps) * timeframe_minutes * SECONDS_PER_MINUTE) as i64;
+		let data_loader = crate::data::DataLoader::new();
+		let data_pipeline = DataPipeline::new();
+		let calibrator = crate::targets::calibration::ParameterCalibrator::from_training_config_with_seed(
+			&self.config,
+			Some(self.config.training.seed),
+		);
+		let mut forest_pool_parts: HashMap<(TargetType, String, usize), Vec<ForestPool>> = HashMap::new();
+		let tree_input_indices =
+			crate::features::window_summary::tree_input_column_indices(&target_windows.feature_names);
+		if trade_every_rows {
+			for ((target_type, horizon), own_windows) in &target_windows.windows_by_target {
+				if *target_type != TargetType::Trade {
+					continue;
+				}
+				let target_name = generate_target_name(*target_type, horizon);
+				let rows = target_windows
+					.trade_forest_rows
+					.get(&(*target_type, horizon.clone()))
+					.ok_or_else(|| VangaError::DataError(format!("Missing every-row forest data for {target_name}")))?;
+				for (window_index, own_window) in own_windows.iter().enumerate() {
+					let (first_anchor, last_anchor) = validation_span(own_window, &target_windows.row_timestamps)
+						.ok_or_else(|| {
+							VangaError::DataError(format!(
+								"Forest pooling needs validation sequences for {} window {}",
+								target_name,
+								window_index + 1
+							))
+						})?;
+					let pool = every_row_forest_pool(
+						rows,
+						&target_windows.row_timestamps,
+						first_anchor,
+						last_anchor,
+						purge_seconds,
+						&tree_input_indices,
+						EveryRowPoolSource::OwnSymbol,
+					)
+					.map_err(|error| {
+						VangaError::DataError(format!(
+							"Forest pool {} for {} window {}: {}",
+							config.symbol,
+							target_name,
+							window_index + 1,
+							error
+						))
+					})?;
+					log::info!(
+						"🌲 Forest pool {} for {} window {}: {} training rows kept, {} validation rows, validation anchor {}",
+						config.symbol,
+						target_name,
+						window_index + 1,
+						pool.inputs.nrows(),
+						pool.validation_inputs.nrows(),
+						first_anchor
+					);
+					forest_pool_parts
+						.entry((*target_type, horizon.clone(), window_index))
+						.or_default()
+						.push(pool);
+				}
+			}
+		}
+
+		for pool_path in &pool_paths {
+			let pool_raw_data = data_loader.load_csv(pool_path).await?;
+			let pool_timeframe_minutes = crate::utils::parser::detect_timeframe_minutes(&pool_raw_data)?;
+			if pool_timeframe_minutes != timeframe_minutes {
+				return Err(VangaError::ConfigError(format!(
+					"Forest pool timeframe mismatch for {}: own data is {}m, pool data is {}m",
+					pool_path.display(),
+					timeframe_minutes,
+					pool_timeframe_minutes
+				)));
+			}
+			let pool_ohlcv = crate::utils::market_data::extract_ohlcv_data(&pool_raw_data)?;
+			drop(pool_raw_data);
+			let pool_params = calibrator
+				.calibrate(
+					&pool_ohlcv,
+					sequence_length,
+					&config.horizons,
+					None,
+					config.data.sequence_overlap,
+					timeframe_minutes,
+				)
+				.await?;
+			drop(pool_ohlcv);
+			let pool_windows = data_pipeline
+				.prepare_training_data_with_calibrated_params(pool_path, config, Some(&pool_params))
+				.await?;
+			validate_pool_feature_names(&target_windows.feature_names, &pool_windows.feature_names, pool_path)?;
+
+			for ((target_type, horizon), own_windows) in &target_windows.windows_by_target {
+				let target_name = generate_target_name(*target_type, horizon);
+				if *target_type == TargetType::Trade && trade_every_rows {
+					let rows = pool_windows
+						.trade_forest_rows
+						.get(&(*target_type, horizon.clone()))
+						.ok_or_else(|| {
+							VangaError::DataError(format!(
+								"Forest pool {} has no every-row data for {}",
+								pool_path.display(),
+								target_name
+							))
+						})?;
+					for (window_index, own_window) in own_windows.iter().enumerate() {
+						let (first_anchor, last_anchor) = validation_span(own_window, &target_windows.row_timestamps)
+							.ok_or_else(|| {
+							VangaError::DataError(format!(
+								"Forest pooling needs validation sequences for {} window {}",
+								target_name,
+								window_index + 1
+							))
+						})?;
+						let pool = every_row_forest_pool(
+							rows,
+							&pool_windows.row_timestamps,
+							first_anchor,
+							last_anchor,
+							purge_seconds,
+							&tree_input_indices,
+							EveryRowPoolSource::OtherSymbol,
+						)
+						.map_err(|error| {
+							VangaError::DataError(format!(
+								"Forest pool {} for {} window {}: {}",
+								pool_path.display(),
+								target_name,
+								window_index + 1,
+								error
+							))
+						})?;
+						log::info!(
+							"🌲 Forest pool {} for {} window {}: {} training rows kept, {} validation rows, validation anchor {}",
+							pool_path.display(),
+							target_name,
+							window_index + 1,
+							pool.inputs.nrows(),
+							pool.validation_inputs.nrows(),
+							first_anchor
+						);
+						forest_pool_parts
+							.entry((*target_type, horizon.clone(), window_index))
+							.or_default()
+							.push(pool);
+					}
+					continue;
+				}
+				let pool_window = pool_windows
+					.windows_by_target
+					.get(&(*target_type, horizon.clone()))
+					.and_then(|windows| windows.last())
+					.ok_or_else(|| {
+						VangaError::DataError(format!(
+							"Forest pool {} has no last training window for {}",
+							pool_path.display(),
+							target_name
+						))
+					})?;
+				let (pool_train_targets, pool_val_targets) =
+					self.process_window_targets(pool_window, "forest pooling")?;
+				let (pool_single_target, pool_single_val_target) = extract_single_target_data(
+					&pool_train_targets,
+					Some(&pool_val_targets),
+					pool_window,
+					&target_name,
+					"forest pooling",
+				)?;
+				let pool_single_val_target = pool_single_val_target.ok_or_else(|| {
+					VangaError::DataError(format!(
+						"Forest pool {} has no validation targets for {}",
+						pool_path.display(),
+						target_name
+					))
+				})?;
+				let last_step = pool_window.train_data.sequences.shape()[1] - 1;
+				let validation_last_step = pool_window.val_data.sequences.shape()[1] - 1;
+				let input_feature_indices: Vec<usize> = if tree_input_indices.is_empty() {
+					(0..pool_window.train_data.sequences.shape()[2]).collect()
+				} else {
+					tree_input_indices.clone()
+				};
+
+				for (window_index, own_window) in own_windows.iter().enumerate() {
+					let first_validation_anchor = first_validation_anchor(own_window, &target_windows.row_timestamps)
+						.ok_or_else(|| {
+						VangaError::DataError(format!(
+							"Forest pooling needs validation sequences for {} window {}",
+							target_name,
+							window_index + 1
+						))
+					})?;
+					let kept = pool_rows_before_validation(
+						&pool_window.train_data.sequence_indices,
+						&pool_windows.row_timestamps,
+						first_validation_anchor,
+						purge_seconds,
+					)
+					.map_err(|error| {
+						VangaError::DataError(format!(
+							"Forest pool {} for {} window {}: {}",
+							pool_path.display(),
+							target_name,
+							window_index + 1,
+							error
+						))
+					})?;
+					let kept_rows: Vec<usize> = kept.iter().map(|(row, _)| *row).collect();
+					let anchor_times = kept.iter().map(|(_, timestamp)| *timestamp).collect();
+					let inputs = Array2::from_shape_fn((kept.len(), input_feature_indices.len()), |(row, feature)| {
+						pool_window.train_data.sequences[[kept_rows[row], last_step, input_feature_indices[feature]]]
+					});
+					let targets = pool_single_target.select(Axis(0), &kept_rows);
+					let validation_rows: Vec<usize> = pool_window
+						.val_data
+						.sequence_indices
+						.iter()
+						.enumerate()
+						.filter(|(_, index)| {
+							anchor_time(**index, &pool_windows.row_timestamps) >= first_validation_anchor
+						})
+						.map(|(row, _)| row)
+						.collect();
+					let validation_inputs = Array2::from_shape_fn(
+						(validation_rows.len(), input_feature_indices.len()),
+						|(row, feature)| {
+							pool_window.val_data.sequences[[
+								validation_rows[row],
+								validation_last_step,
+								input_feature_indices[feature],
+							]]
+						},
+					);
+					let validation_targets = pool_single_val_target.select(Axis(0), &validation_rows);
+					log::info!(
+						"🌲 Forest pool {} for {} window {}: {} rows kept, {} dropped as not ending before the validation anchor (unix seconds {})",
+						pool_path.display(),
+						target_name,
+						window_index + 1,
+						kept.len(),
+						pool_window.train_data.sequence_indices.len() - kept.len(),
+						first_validation_anchor
+					);
+					forest_pool_parts
+						.entry((*target_type, horizon.clone(), window_index))
+						.or_default()
+						.push(ForestPool {
+							inputs,
+							targets,
+							validation_inputs,
+							validation_targets,
+							anchor_times,
+							kind: ForestPoolKind::OtherSymbolsBalanced,
+						});
+				}
+			}
+		}
+
+		for (key, pools) in forest_pool_parts {
+			let pool = concatenate_forest_pools(&pools)?;
+			let inputs = forest_inputs.get_mut(&key).ok_or_else(|| {
+				VangaError::DataError(format!(
+					"Forest pool has no owning inputs for {:?} {} window {}",
+					key.0,
+					key.1,
+					key.2 + 1
+				))
+			})?;
+			inputs.pool = Some(pool);
+		}
+
+		Ok(forest_inputs)
+	}
+
 	/// Execute complete multi-target LSTM training pipeline
 	///
 	/// Implements walk-forward analysis with progressive learning:
@@ -549,18 +1230,7 @@ impl ModelTrainer {
 		let ohlcv_data = crate::utils::market_data::extract_ohlcv_data(&raw_data)?;
 
 		// Get ACTUAL sequence length from config
-		let sequence_length = match &self.config.model.sequence_length {
-			crate::config::model::SequenceLengthConfig::Fixed(len) => *len as usize,
-			crate::config::model::SequenceLengthConfig::Auto { min_length, max_length } => {
-				// For auto, use the middle value as best guess for calibration
-				((min_length + max_length) / 2) as usize
-			}
-			crate::config::model::SequenceLengthConfig::Adaptive => {
-				// For adaptive, we need to analyze the data to determine best length
-				// For now use a reasonable default
-				60
-			}
-		};
+		let sequence_length = calibration_sequence_length(&self.config);
 
 		log::info!(
 			"🎯 Calibrating with sequence_length={} for {} horizons: {:?}",
@@ -729,151 +1399,9 @@ impl ModelTrainer {
 			)
 			.await?;
 
-		if !self.config.model.xgboost.pool_data.is_empty() && self.config.continue_training {
-			return Err(VangaError::ConfigError(
-				"model.xgboost.pool_data cannot be used with continue_training".to_string(),
-			));
-		}
-		for pool_path in &self.config.model.xgboost.pool_data {
-			if pool_path == &self.config.data_path {
-				return Err(VangaError::ConfigError(format!(
-					"model.xgboost.pool_data path {} equals the symbol's own data_path",
-					pool_path.display()
-				)));
-			}
-		}
-
-		let mut forest_pool_parts: HashMap<(TargetType, String, usize), Vec<ForestPool>> = HashMap::new();
-		if !self.config.model.xgboost.pool_data.is_empty() {
-			let max_horizon_steps = self
-				.config
-				.horizons
-				.iter()
-				.map(|horizon| crate::utils::parser::parse_horizon_to_steps(horizon, timeframe_minutes))
-				.collect::<Result<Vec<_>>>()?
-				.into_iter()
-				.max()
-				.ok_or_else(|| VangaError::ConfigError("Forest pooling requires at least one horizon".to_string()))?;
-			let validation_gap_steps = if self.config.training.validation_gap.is_empty() {
-				0
-			} else {
-				crate::utils::parser::parse_horizon_to_steps(
-					&self.config.training.validation_gap,
-					timeframe_minutes,
-				)?
-			};
-			let purge_seconds =
-				((max_horizon_steps + validation_gap_steps) * timeframe_minutes * SECONDS_PER_MINUTE) as i64;
-
-			for pool_path in &self.config.model.xgboost.pool_data {
-				let pool_raw_data = data_loader.load_csv(pool_path).await?;
-				let pool_timeframe_minutes = crate::utils::parser::detect_timeframe_minutes(&pool_raw_data)?;
-				if pool_timeframe_minutes != timeframe_minutes {
-					return Err(VangaError::ConfigError(format!(
-						"Forest pool timeframe mismatch for {}: own data is {}m, pool data is {}m",
-						pool_path.display(),
-						timeframe_minutes,
-						pool_timeframe_minutes
-					)));
-				}
-				let pool_ohlcv = crate::utils::market_data::extract_ohlcv_data(&pool_raw_data)?;
-				drop(pool_raw_data);
-				let pool_params = calibrator
-					.calibrate(
-						&pool_ohlcv,
-						sequence_length,
-						&self.config.horizons,
-						None,
-						final_overlap,
-						timeframe_minutes,
-					)
-					.await?;
-				drop(pool_ohlcv);
-				let pool_windows = data_pipeline
-					.prepare_training_data_with_calibrated_params(pool_path, &final_config, Some(&pool_params))
-					.await?;
-				validate_pool_feature_names(&target_windows.feature_names, &pool_windows.feature_names, pool_path)?;
-
-				for ((target_type, horizon), own_windows) in &target_windows.windows_by_target {
-					let target_name = generate_target_name(*target_type, horizon);
-					let pool_window = pool_windows
-						.windows_by_target
-						.get(&(*target_type, horizon.clone()))
-						.and_then(|windows| windows.last())
-						.ok_or_else(|| {
-							VangaError::DataError(format!(
-								"Forest pool {} has no last training window for {}",
-								pool_path.display(),
-								target_name
-							))
-						})?;
-					let (pool_train_targets, pool_val_targets) =
-						self.process_window_targets(pool_window, "forest pooling")?;
-					let (pool_single_target, _) = extract_single_target_data(
-						&pool_train_targets,
-						Some(&pool_val_targets),
-						pool_window,
-						&target_name,
-						"forest pooling",
-					)?;
-					let last_step = pool_window.train_data.sequences.shape()[1] - 1;
-					let feature_count = pool_window.train_data.sequences.shape()[2];
-
-					for (window_idx, own_window) in own_windows.iter().enumerate() {
-						let first_validation_anchor = own_window
-							.val_data
-							.sequence_indices
-							.iter()
-							.map(|index| anchor_time(*index, &target_windows.row_timestamps))
-							.min()
-							.ok_or_else(|| {
-								VangaError::DataError(format!(
-									"Forest pooling needs validation sequences for {} window {}",
-									target_name,
-									window_idx + 1
-								))
-							})?;
-						let kept = pool_rows_before_validation(
-							&pool_window.train_data.sequence_indices,
-							&pool_windows.row_timestamps,
-							first_validation_anchor,
-							purge_seconds,
-						)
-						.map_err(|error| {
-							VangaError::DataError(format!(
-								"Forest pool {} for {} window {}: {}",
-								pool_path.display(),
-								target_name,
-								window_idx + 1,
-								error
-							))
-						})?;
-						// The forest reads only the last input step, so only that step is kept
-						let inputs = Array2::from_shape_fn((kept.len(), feature_count), |(row, feature)| {
-							pool_window.train_data.sequences[[kept[row], last_step, feature]]
-						});
-						let targets = pool_single_target.select(Axis(0), &kept);
-						log::info!(
-							"🌲 Forest pool {} for {} window {}: {} rows kept, {} dropped as not ending before the validation anchor (unix seconds {})",
-							pool_path.display(),
-							target_name,
-							window_idx + 1,
-							kept.len(),
-							pool_window.train_data.sequence_indices.len() - kept.len(),
-							first_validation_anchor
-						);
-						forest_pool_parts
-							.entry((*target_type, horizon.clone(), window_idx))
-							.or_default()
-							.push(ForestPool { inputs, targets });
-					}
-				}
-			}
-		}
-		let forest_pools = forest_pool_parts
-			.into_iter()
-			.map(|(key, pools)| concatenate_forest_pools(&pools).map(|pool| (key, pool)))
-			.collect::<Result<HashMap<_, _>>>()?;
+		let forest_inputs = self
+			.build_forest_inputs(&target_windows, &final_config, timeframe_minutes, sequence_length)
+			.await?;
 
 		if let Some(model) = &continued_model {
 			let prepared_target_names: Vec<_> = target_windows
@@ -1012,7 +1540,7 @@ impl ModelTrainer {
 
 				let window = &windows[window_idx];
 				let target_key = (*target_type, horizon.clone());
-				let forest_pool = forest_pools.get(&(*target_type, horizon.clone(), window_idx));
+				let forest_inputs = forest_inputs.get(&(*target_type, horizon.clone(), window_idx));
 				log::info!(
 					"🎯 {:?} {} Window {}/{}: {} train samples, {} validation samples",
 					target_type,
@@ -1041,7 +1569,7 @@ impl ModelTrainer {
 							*target_type,
 							horizon,
 							window_lr,
-							forest_pool,
+							forest_inputs,
 						)
 						.await?
 					} else {
@@ -1057,7 +1585,7 @@ impl ModelTrainer {
 							horizon,
 							&device,
 							&target_windows.feature_names,
-							forest_pool,
+							forest_inputs,
 						)
 						.await?
 					};
@@ -1087,7 +1615,7 @@ impl ModelTrainer {
 							*target_type,
 							horizon,
 							window_lr,
-							forest_pool,
+							forest_inputs,
 						)
 						.await?;
 
@@ -1189,11 +1717,12 @@ impl ModelTrainer {
 
 		// Set complete training config on model before saving
 		final_model.set_feature_names(target_windows.feature_names.clone())?;
-		final_model.set_training_config(final_config);
+		final_model.set_training_config(final_config.clone());
 
 		// CRITICAL: Set calibrated target parameters for consistent prediction reconstruction
 		final_model.set_calibrated_parameters(calibrated_params);
 		log::info!("✅ Calibrated target parameters stored with model for consistent prediction reconstruction");
+		fit_trade_take_cuts(&mut final_model, &target_windows, &final_config).await?;
 
 		// Enable final test evaluation with target-specific balanced test data
 		// Each target now has its own balanced test split for proper evaluation
@@ -1227,7 +1756,7 @@ impl ModelTrainer {
 		horizon: &str,
 		device: &candle_core::Device,
 		feature_names: &[String],
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<MultiTargetLSTMModel> {
 		log::info!(
 			"🎯 Training {:?} {} with target-specific balanced sequences ({} samples)",
@@ -1291,7 +1820,7 @@ impl ModelTrainer {
 					targets: &single_train_target,
 					val_sequences: Some(&window.val_data.sequences),
 					val_targets: single_val_target.as_ref(),
-					forest_pool,
+					forest_inputs,
 				},
 				&window_config,
 			)
@@ -1309,7 +1838,7 @@ impl ModelTrainer {
 		target_type: crate::targets::TargetType,
 		horizon: &str,
 		window_lr: f64,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<MultiTargetLSTMModel> {
 		// Generate target name using helper function
 		let current_target_name = generate_target_name(target_type, horizon);
@@ -1351,7 +1880,7 @@ impl ModelTrainer {
 					new_targets: &single_train_target,
 					val_sequences: Some(&window.val_data.sequences), // CRITICAL: Prevents overfitting
 					val_targets: single_val_target.as_ref(),         // CRITICAL: Prevents overfitting
-					forest_pool,
+					forest_inputs,
 				},
 				&window_config,
 			)
@@ -1754,6 +2283,11 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 	log::info!("📊 Preparing training data for XGBoost training...");
 
 	let data_pipeline = DataPipeline::new();
+	let data_loader = crate::data::DataLoader::new();
+	let raw_data = data_loader.load_csv(&config.data_path).await?;
+	let timeframe_minutes = crate::utils::parser::detect_timeframe_minutes(&raw_data)?;
+	drop(raw_data);
+	let sequence_length = calibration_sequence_length(&config);
 
 	// Load and prepare data with calibrated parameters from the model
 	let calibrated_params = model
@@ -1763,6 +2297,20 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 
 	let target_windows = data_pipeline
 		.prepare_training_data_with_calibrated_params(&config.data_path, &config, Some(&calibrated_params))
+		.await?;
+	// The LSTM stays as trained, so the new rows must carry the columns it was trained on, in the same order
+	let saved_feature_names = model
+		.get_feature_names()
+		.ok_or_else(|| VangaError::model("Model missing feature names"))?;
+	if saved_feature_names != target_windows.feature_names.as_slice() {
+		return Err(VangaError::ModelError(format!(
+			"Forest-only training feature mismatch: saved model has {:?}, prepared data has {:?}",
+			saved_feature_names, target_windows.feature_names
+		)));
+	}
+	let forest_trainer = ModelTrainer::new(config.clone());
+	let mut forest_inputs = forest_trainer
+		.build_forest_inputs(&target_windows, &config, timeframe_minutes, sequence_length)
 		.await?;
 
 	log::info!(
@@ -1799,6 +2347,7 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 			(TargetType::StopLevel, parts[2].to_string())
 		} else if parts.len() == 2 {
 			let target_type = match parts[0] {
+				"trade" => TargetType::Trade,
 				"direction" => TargetType::Direction,
 				"volatility" => TargetType::Volatility,
 				"sentiment" => TargetType::Sentiment,
@@ -1829,6 +2378,7 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 		let window = windows
 			.first()
 			.ok_or_else(|| VangaError::DataError(format!("Empty window list for {:?} {}", target_type, horizon)))?;
+		let target_forest_inputs = forest_inputs.remove(&(target_type, horizon.clone(), 0));
 
 		// Extract this target's sequences (already balanced!)
 		let sequences = window.train_data.sequences.clone();
@@ -1883,7 +2433,13 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 			log::info!("      Class {}: {} samples ({:.1}%)", class, count, percentage);
 		}
 
-		target_data_vec.push((sequences, single_target, val_sequences, single_val_target));
+		target_data_vec.push((
+			sequences,
+			single_target,
+			val_sequences,
+			single_val_target,
+			target_forest_inputs,
+		));
 	}
 
 	// Train XGBoost with each target's own balanced data
@@ -1891,6 +2447,7 @@ pub async fn train_xgboost_only_model(config: TrainingConfig) -> Result<MultiTar
 	model.train_xgboost_only(target_data_vec, &config).await?;
 
 	log::info!("✅ XGBoost training completed successfully");
+	fit_trade_take_cuts(&mut model, &target_windows, &config).await?;
 
 	// Save the updated model with XGBoost components
 	let model_path = crate::utils::model_path::get_model_path(&config.symbol);
@@ -1960,13 +2517,14 @@ fn extract_targets_for_multi_model(targets: &PreparedTargets, target_names: &[St
 		let target_data = match target_type {
             "price_level" => targets.price_levels.get(horizon),
             "stop_level" => targets.stop_levels.get(horizon),
+			"trade" => targets.trade.get(horizon),
             "direction" => targets.direction.get(horizon),
             "volatility" => targets.volatility.get(horizon),
             "sentiment" => targets.sentiment.get(horizon),
             "volume" => targets.volume.get(horizon),
             _ => {
                 return Err(VangaError::DataError(format!(
-                "Unknown target type '{}' - supported types: price_level, stop_level, direction, volatility, sentiment, volume",
+                "Unknown target type '{}' - supported types: price_level, stop_level, trade, direction, volatility, sentiment, volume",
                 target_type
             )))
             }
@@ -2029,6 +2587,7 @@ fn generate_target_name(target_type: crate::targets::TargetType, horizon: &str) 
 	let target_type_str = match target_type {
 		crate::targets::TargetType::PriceLevel => "price_level",
 		crate::targets::TargetType::StopLevel => "stop_level",
+		crate::targets::TargetType::Trade => "trade",
 		crate::targets::TargetType::Direction => "direction",
 		crate::targets::TargetType::Volatility => "volatility",
 		crate::targets::TargetType::Sentiment => "sentiment",

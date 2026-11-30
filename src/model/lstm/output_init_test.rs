@@ -298,7 +298,7 @@ fn seeded_weights_dropout_and_saved_calibration_roundtrip() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("T_0");
 	first.save(&path).unwrap();
-	let reloaded = LSTMModel::load_with_model_config(&path, &config, 3, 5, Vec::new()).unwrap();
+	let reloaded = LSTMModel::load_with_model_config(&path, &config, 3, 5, Vec::new(), Vec::new()).unwrap();
 	assert_eq!(
 		reloaded
 			.ensemble_calibrator
@@ -323,6 +323,11 @@ fn seeded_weights_dropout_and_saved_calibration_roundtrip() {
 	.unwrap();
 	let names = vec!["close".to_string(), "volume".to_string(), "rsi".to_string()];
 	wrapper.set_feature_names(names.clone()).unwrap();
+	wrapper.set_training_config(crate::config::TrainingConfig {
+		horizons: vec!["8h".to_string()],
+		model: config.clone(),
+		..Default::default()
+	});
 	let wrapper_path = dir.path().join("T");
 	wrapper.save(&wrapper_path).unwrap();
 	let saved: serde_json::Value =

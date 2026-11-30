@@ -50,9 +50,25 @@ impl DataPreprocessor {
 		}
 
 		crate::utils::market_data::extract_ohlcv_data(&df)?;
+		let source_columns: Vec<String> = df
+			.get_column_names()
+			.iter()
+			.filter(|name| {
+				!matches!(
+					name.as_str(),
+					"timestamp" | "open" | "high" | "low" | "close" | "volume"
+				)
+			})
+			.map(|name| name.to_string())
+			.collect();
 
 		// Apply feature engineering pipeline
 		if let Some(features_config) = features_config {
+			if features_config.window_summary.enabled && !features_config.context.enabled {
+				return Err(VangaError::ConfigError(
+					"features.window_summary.enabled needs features.context.enabled".to_string(),
+				));
+			}
 			// STEP 1: Generate technical indicators if enabled (50+ indicators)
 			if features_config.technical_indicators.enabled {
 				log::info!("🔧 Generating technical indicators (50+ indicators)...");
@@ -90,15 +106,21 @@ impl DataPreprocessor {
 			if features_config.context.enabled {
 				df = crate::features::context::add_context_features(df, features_config.stats_window_bars)?;
 				log::info!("✅ Context features added: {} columns", df.width());
-			}
-			if features_config.context.boundaries {
 				let boundary_inputs = boundary_inputs.ok_or_else(|| {
 					VangaError::ConfigError(
-						"features.context.boundaries needs the calibrated label parameters of the model".to_string(),
+						"features.context.enabled needs the calibrated label parameters of the model".to_string(),
 					)
 				})?;
 				df = crate::features::boundary::add_boundary_features(df, boundary_inputs)?;
 				log::info!("✅ Label-boundary inputs added: {} columns", df.width());
+				if features_config.window_summary.enabled {
+					df = crate::features::window_summary::add_window_summary_features(
+						df,
+						&source_columns,
+						boundary_inputs.sequence_length,
+					)?;
+					log::info!("✅ Window summary features added: {} columns", df.width());
+				}
 			}
 		} else {
 			log::warn!("⚠️ No feature configuration provided - using raw OHLCV data only");
@@ -667,6 +689,8 @@ impl DataPreprocessor {
 			"open" | "high" | "low" | "close" => false,
 			// Context inputs are levels by design: capping them would remove the extremes they report
 			name if crate::features::context::is_context_column(name) => false,
+			// Window summaries are already scaled by the same window as the model input
+			name if crate::features::window_summary::is_window_summary_column(name) => false,
 			// Process all other columns (volume, indicators, etc.)
 			_ => true,
 		}

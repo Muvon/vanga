@@ -157,3 +157,23 @@ fn window_normalisation_leaves_context_columns_untouched() {
 	assert!(close.iter().sum::<f64>().abs() < 1e-9, "close is centred: {close:?}");
 	assert!(close[0] < 0.0 && close[3] > 0.0);
 }
+
+#[test]
+fn window_normalisation_leaves_window_summary_columns_untouched() {
+	let summary = vec![-0.4, 0.2, 1.7, 0.1];
+	let window = df!(
+		"timestamp" => [0i64, 3600, 7200, 10800],
+		"close" => [10.0, 12.0, 14.0, 16.0],
+		"win_ret_1" => summary.clone(),
+	)
+	.unwrap();
+	let normalised = SequenceGenerator::new().normalize_sequence_window(&window).unwrap();
+	let kept: Vec<f64> = normalised
+		.column("win_ret_1")
+		.unwrap()
+		.f64()
+		.unwrap()
+		.into_no_null_iter()
+		.collect();
+	assert_eq!(kept, summary);
+}

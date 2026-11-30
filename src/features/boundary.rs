@@ -116,7 +116,8 @@ impl HorizonLabels<'_> {
 }
 
 /// Add the boundary columns of every calibrated price-level, stop-level and direction label. Rows before
-/// the first complete input sequence hold NaN.
+/// the first complete input sequence hold NaN. A trade label adds no columns: its stop and target lie a
+/// configured number of normal moves from the last close, the same on every row.
 pub fn add_boundary_features(mut df: DataFrame, inputs: &BoundaryInputs) -> Result<DataFrame> {
 	if inputs.sequence_length < MIN_SEQUENCE_BARS {
 		return Err(VangaError::ConfigError(format!(
@@ -135,9 +136,12 @@ pub fn add_boundary_features(mut df: DataFrame, inputs: &BoundaryInputs) -> Resu
 		};
 		let names = labels.column_names(horizon);
 		if names.is_empty() {
+			if inputs.calibrated.get_trade(horizon).is_some() {
+				continue;
+			}
 			return Err(VangaError::ConfigError(format!(
-				"features.context.boundaries is on, but horizon {horizon} has no calibrated price-level, \
-				 stop-level or direction label"
+				"features.context.enabled is on, but horizon {horizon} has no calibrated price-level, \
+				 stop-level, direction or trade label"
 			)));
 		}
 		let mut columns = vec![vec![f64::NAN; rows.len()]; names.len()];

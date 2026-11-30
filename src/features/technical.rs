@@ -417,6 +417,40 @@ pub(crate) fn calculate_obv(close: &[f64], volume: &[f64]) -> Vec<f64> {
 	result
 }
 
+/// Net on-balance volume of the last `period` bars as a share of the volume traded in them, in [-1, 1].
+///
+/// The on-balance total counts from the first row of the input, so its relative change depends on how much
+/// history the caller supplies. This share reads only the last `period` bars and the close before them.
+pub(crate) fn calculate_obv_flow(close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
+	let mut flow = vec![f64::NAN; close.len()];
+
+	if period == 0 {
+		return flow;
+	}
+
+	for (i, share) in flow.iter_mut().enumerate().skip(period) {
+		let mut net_volume = 0.0;
+		let mut total_volume = 0.0;
+
+		for j in (i + 1 - period)..=i {
+			total_volume += volume[j];
+			if close[j] > close[j - 1] {
+				net_volume += volume[j];
+			} else if close[j] < close[j - 1] {
+				net_volume -= volume[j];
+			}
+		}
+
+		*share = if total_volume > 0.0 {
+			net_volume / total_volume
+		} else {
+			0.0
+		};
+	}
+
+	flow
+}
+
 /// Calculate Money Flow Index (MFI)
 fn calculate_mfi(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
 	if close.len() < 2 {
@@ -1016,15 +1050,14 @@ pub(crate) fn add_volume_indicators(
 		}
 	}
 
-	// Add AD line momentum if PV divergence is enabled
+	// Net on-balance volume per momentum period if PV divergence is enabled
 	if momentum_config.pv_divergence_enabled {
-		let obv_values = calculate_obv(close, volume);
 		for &mom_period in &momentum_config.momentum_periods {
-			let ad_momentum = calculate_momentum(&obv_values, mom_period as usize);
-			let ad_mom_name = format!("ad_momentum_{}", mom_period);
+			let obv_flow = calculate_obv_flow(close, volume, mom_period as usize);
+			let obv_flow_name = format!("obv_flow_{}", mom_period);
 			df = df
-				.with_column(Series::new(ad_mom_name.clone().into(), ad_momentum).into_column())
-				.map_err(|e| VangaError::FeatureError(format!("Failed to add {}: {}", ad_mom_name, e)))?
+				.with_column(Series::new(obv_flow_name.clone().into(), obv_flow).into_column())
+				.map_err(|e| VangaError::FeatureError(format!("Failed to add {}: {}", obv_flow_name, e)))?
 				.clone();
 		}
 	}
@@ -1188,20 +1221,7 @@ fn add_crypto_specific_indicators(mut df: DataFrame, params: CryptoIndicatorPara
 		price_velocity[i] = (close[i] - close[i - 1]) / close[i - 1] * 100.0;
 	}
 
-	// VWAP (Volume Weighted Average Price)
-	let mut vwap = vec![f64::NAN; close.len()];
-	let mut cum_volume = 0.0;
-	let mut cum_price_volume = 0.0;
-
-	for i in 0..close.len() {
-		let typical_price = (high[i] + low[i] + close[i]) / 3.0;
-		cum_price_volume += typical_price * volume[i];
-		cum_volume += volume[i];
-
-		if cum_volume > 0.0 {
-			vwap[i] = cum_price_volume / cum_volume;
-		}
-	}
+	let vwap = calculate_window_vwap(high, low, close, volume, stats_window_bars);
 
 	// Price inefficiency: Body-to-Range ratio (measures directional strength vs rejection)
 	// For 24/7 crypto markets, inter-candle gaps don't exist (open[i] == close[i-1])
@@ -1287,8 +1307,8 @@ fn add_crypto_specific_indicators(mut df: DataFrame, params: CryptoIndicatorPara
 		.clone();
 
 	df = df
-		.with_column(Series::new("vwap".into(), vwap).into_column())
-		.map_err(|e| VangaError::FeatureError(format!("Failed to add VWAP: {}", e)))?
+		.with_column(Series::new(WINDOW_VWAP_COLUMN.into(), vwap).into_column())
+		.map_err(|e| VangaError::FeatureError(format!("Failed to add {}: {}", WINDOW_VWAP_COLUMN, e)))?
 		.clone();
 
 	df = df
@@ -1372,6 +1392,46 @@ fn calculate_volume_weighted_average_price(close: &[f64], volume: &[f64], period
 			weighted_price_sum / total_volume
 		} else {
 			close[i] // Fallback to current price if no volume
+		};
+	}
+
+	vwap
+}
+
+/// Column of the typical price's volume-weighted average over the statistics window.
+pub(crate) const WINDOW_VWAP_COLUMN: &str = "vwap_stats_window";
+
+/// Volume-weighted average of the typical price over the last `window` bars, the current one included.
+///
+/// NaN until the window is full, and every window is summed on its own, so a value never depends on where the
+/// input starts: prediction on a short input sees exactly the value training saw.
+pub(crate) fn calculate_window_vwap(
+	high: &[f64],
+	low: &[f64],
+	close: &[f64],
+	volume: &[f64],
+	window: usize,
+) -> Vec<f64> {
+	let mut vwap = vec![f64::NAN; close.len()];
+
+	if window == 0 {
+		return vwap;
+	}
+
+	for i in (window - 1)..close.len() {
+		let mut total_volume = 0.0;
+		let mut weighted_price_sum = 0.0;
+
+		for j in (i + 1 - window)..=i {
+			weighted_price_sum += (high[j] + low[j] + close[j]) / 3.0 * volume[j];
+			total_volume += volume[j];
+		}
+
+		vwap[i] = if total_volume > 0.0 {
+			weighted_price_sum / total_volume
+		} else {
+			// No volume in the window: the bar's own typical price
+			(high[i] + low[i] + close[i]) / 3.0
 		};
 	}
 

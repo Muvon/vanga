@@ -70,6 +70,7 @@ csv-async = "1.3"
 # Removed problematic xgb crate - replaced with smartcore
 # xgb = "3.0.4"  # Had learning issues - uniform predictions
 smartcore = { version = "0.4", features = ["serde"] }  # Pure Rust ML library with Random Forest, Decision Trees
+forust-ml = "0.4"
 
 # macOS-specific Metal support
 [target.'cfg(target_os = "macos")'.dependencies]

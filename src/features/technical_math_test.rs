@@ -1,7 +1,10 @@
 // Comprehensive mathematical validation tests for technical indicators
 use crate::config::features::TechnicalIndicatorsConfig;
 use crate::features::ta_helpers::calculate_williams_r_ta;
-use crate::features::technical::generate_technical_indicators;
+use crate::features::technical::{
+	calculate_obv_flow, calculate_window_vwap, generate_technical_indicators,
+	generate_technical_indicators_with_window, WINDOW_VWAP_COLUMN,
+};
 use approx::assert_relative_eq;
 use polars::prelude::*;
 
@@ -277,19 +280,60 @@ async fn test_vwap_calculation() {
 	);
 
 	let config = TechnicalIndicatorsConfig::default();
-	let result = generate_technical_indicators(df, &config).await.unwrap();
+	let result = generate_technical_indicators_with_window(df, &config, 2).await.unwrap();
 
-	// Check VWAP column exists
-	assert!(result.column("vwap").is_ok());
+	let vwap_series = result.column(WINDOW_VWAP_COLUMN).unwrap().f64().unwrap();
 
-	let vwap_series = result.column("vwap").unwrap().f64().unwrap();
-
-	// VWAP is cumulative, so it should be calculated from start
-	// VWAP[0] = (100*1000) / 1000 = 100.0
-	assert_relative_eq!(vwap_series.get(0).unwrap(), 100.0, epsilon = 1e-5);
+	// The window of 2 bars is not full at the first bar
+	assert!(vwap_series.get(0).unwrap().is_nan());
 
 	// VWAP[1] = (100*1000 + 110*2000) / (1000+2000) = 106.67
 	assert_relative_eq!(vwap_series.get(1).unwrap(), 106.666666, epsilon = 1e-5);
+
+	// VWAP[3] reads bars 2 and 3 only = (105*1500 + 115*2500) / (1500+2500) = 111.25
+	assert_relative_eq!(vwap_series.get(3).unwrap(), 111.25, epsilon = 1e-5);
+}
+
+#[test]
+fn test_obv_flow_is_the_net_share_of_the_period_volume() {
+	let close = [10.0, 11.0, 10.0, 10.0, 12.0];
+	let volume = [5.0, 10.0, 20.0, 30.0, 40.0];
+
+	let flow = calculate_obv_flow(&close, &volume, 2);
+
+	assert!(flow[0].is_nan() && flow[1].is_nan());
+	// Bars 1 and 2: +10 then -20 of 30
+	assert_relative_eq!(flow[2], -10.0 / 30.0, epsilon = 1e-12);
+	// Bars 2 and 3: -20 then an unchanged close, of 50
+	assert_relative_eq!(flow[3], -20.0 / 50.0, epsilon = 1e-12);
+	// Bars 3 and 4: an unchanged close then +40, of 70
+	assert_relative_eq!(flow[4], 40.0 / 70.0, epsilon = 1e-12);
+}
+
+#[test]
+fn test_window_vwap_and_obv_flow_do_not_depend_on_where_the_input_starts() {
+	const BARS: usize = 60;
+	const SKIPPED: usize = 25;
+	let close: Vec<f64> = (0..BARS).map(|i| 100.0 + (i as f64 * 0.7).sin() * 10.0).collect();
+	let high: Vec<f64> = close.iter().map(|x| x + 2.0).collect();
+	let low: Vec<f64> = close.iter().map(|x| x - 3.0).collect();
+	let volume: Vec<f64> = (0..BARS).map(|i| 1000.0 + (i as f64 * 1.3).cos() * 400.0).collect();
+
+	let whole_vwap = calculate_window_vwap(&high, &low, &close, &volume, 10);
+	let tail_vwap = calculate_window_vwap(
+		&high[SKIPPED..],
+		&low[SKIPPED..],
+		&close[SKIPPED..],
+		&volume[SKIPPED..],
+		10,
+	);
+	let whole_flow = calculate_obv_flow(&close, &volume, 6);
+	let tail_flow = calculate_obv_flow(&close[SKIPPED..], &volume[SKIPPED..], 6);
+
+	for index in SKIPPED + 10..BARS {
+		assert_eq!(whole_vwap[index], tail_vwap[index - SKIPPED]);
+		assert_eq!(whole_flow[index], tail_flow[index - SKIPPED]);
+	}
 }
 
 #[tokio::test]

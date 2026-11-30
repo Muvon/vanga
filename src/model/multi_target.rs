@@ -2,7 +2,7 @@
 // Trains separate LSTM models for each target to overcome rust-lstm single-target limitation
 
 use crate::config::ModelConfig;
-use crate::model::lstm::ForestPool;
+use crate::model::lstm::ForestInputs;
 use crate::model::lstm_simple::LSTMModel;
 use crate::targets::{calibration::CalibratedParameters, TargetType};
 use crate::utils::error::{Result, VangaError};
@@ -10,8 +10,8 @@ use ndarray::{Array2, Array3, Axis};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Type alias for XGBoost training data: (train_sequences, train_targets, val_sequences, val_targets)
-type XGBoostTrainingData = (Array3<f64>, Array2<f64>, Array3<f64>, Array2<f64>);
+/// Per-head forest training rows, validation rows and their timestamp-bearing inputs.
+type XGBoostTrainingData = (Array3<f64>, Array2<f64>, Array3<f64>, Array2<f64>, Option<ForestInputs>);
 
 /// Defines the context for a training session.
 pub enum TrainingContext<'a> {
@@ -21,7 +21,7 @@ pub enum TrainingContext<'a> {
 		targets: &'a Array2<f64>,
 		val_sequences: Option<&'a Array3<f64>>,
 		val_targets: Option<&'a Array2<f64>>,
-		forest_pool: Option<&'a ForestPool>,
+		forest_inputs: Option<&'a ForestInputs>,
 	},
 	/// Continues training from a previous state.
 	/// CRITICAL: new_sequences is CUMULATIVE (Window1: 2880, Window2: 3744, etc.) - NOT just new data
@@ -31,7 +31,7 @@ pub enum TrainingContext<'a> {
 		/// CRITICAL: Validation data prevents overfitting in continuation training
 		val_sequences: Option<&'a Array3<f64>>,
 		val_targets: Option<&'a Array2<f64>>,
-		forest_pool: Option<&'a ForestPool>,
+		forest_inputs: Option<&'a ForestInputs>,
 	},
 }
 /// Multi-target LSTM model that trains separate models for each target
@@ -98,6 +98,11 @@ impl MultiTargetLSTMModel {
 				log::debug!("StopLevel target: {} output classes (5-class unified system)", bins);
 				bins
 			}
+			TargetType::Trade => {
+				let classes = crate::config::model::NUM_CLASSES;
+				log::debug!("Trade target: {} output classes", classes);
+				classes
+			}
 			TargetType::Direction => {
 				log::debug!(
 					"Direction target: {} output classes (Dump/Down/Sideways/Up/Pump)",
@@ -136,6 +141,8 @@ impl MultiTargetLSTMModel {
 			TargetType::PriceLevel
 		} else if target_name.starts_with("stop_level_") {
 			TargetType::StopLevel
+		} else if target_name.starts_with("trade_") {
+			TargetType::Trade
 		} else if target_name.starts_with("direction_") {
 			TargetType::Direction
 		} else if target_name.starts_with("volatility_") {
@@ -270,6 +277,7 @@ impl MultiTargetLSTMModel {
 				TargetType::StopLevel => {
 					"bins=5".to_string() // Use unified 5-class system
 				}
+				TargetType::Trade => "classes=5".to_string(),
 				TargetType::Direction => "classes=5".to_string(),
 				TargetType::Volatility => "classes=5".to_string(),
 				TargetType::Sentiment => "classes=5".to_string(),
@@ -321,9 +329,9 @@ impl MultiTargetLSTMModel {
 				targets,
 				val_sequences,
 				val_targets,
-				forest_pool,
+				forest_inputs,
 			} => {
-				self.train_internal(sequences, targets, val_sequences, val_targets, config, forest_pool)
+				self.train_internal(sequences, targets, val_sequences, val_targets, config, forest_inputs)
 					.await
 			}
 			TrainingContext::Continue {
@@ -331,10 +339,17 @@ impl MultiTargetLSTMModel {
 				new_targets,
 				val_sequences,
 				val_targets,
-				forest_pool,
+				forest_inputs,
 			} => {
-				self.continue_training(new_sequences, new_targets, val_sequences, val_targets, config, forest_pool)
-					.await
+				self.continue_training(
+					new_sequences,
+					new_targets,
+					val_sequences,
+					val_targets,
+					config,
+					forest_inputs,
+				)
+				.await
 			}
 		}
 	}
@@ -349,11 +364,11 @@ impl MultiTargetLSTMModel {
 		val_sequences: Option<&Array3<f64>>, // CRITICAL: Prevents overfitting
 		val_targets: Option<&Array2<f64>>,   // CRITICAL: Prevents overfitting
 		config: &crate::config::TrainingConfig,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
-		if forest_pool.is_some() && self.models.len() != 1 {
+		if forest_inputs.is_some() && self.models.len() != 1 {
 			return Err(VangaError::ModelError(format!(
-				"A forest pool belongs to one head, but this wrapper contains {} models",
+				"Forest inputs belong to one head, but this wrapper contains {} models",
 				self.models.len()
 			)));
 		}
@@ -412,7 +427,7 @@ impl MultiTargetLSTMModel {
 					config,
 					val_sequences,              // CRITICAL: Validation prevents overfitting
 					single_val_target.as_ref(), // CRITICAL: Validation prevents overfitting
-					forest_pool,
+					forest_inputs,
 				)
 				.await?;
 
@@ -432,11 +447,11 @@ impl MultiTargetLSTMModel {
 		val_sequences: Option<&Array3<f64>>,
 		val_targets: Option<&Array2<f64>>,
 		config: &crate::config::TrainingConfig,
-		forest_pool: Option<&ForestPool>,
+		forest_inputs: Option<&ForestInputs>,
 	) -> Result<()> {
-		if forest_pool.is_some() && self.models.len() != 1 {
+		if forest_inputs.is_some() && self.models.len() != 1 {
 			return Err(VangaError::ModelError(format!(
-				"A forest pool belongs to one head, but this wrapper contains {} models",
+				"Forest inputs belong to one head, but this wrapper contains {} models",
 				self.models.len()
 			)));
 		}
@@ -538,7 +553,7 @@ impl MultiTargetLSTMModel {
 					config,
 					target_val_sequences.as_ref(),
 					target_val_targets.as_ref(),
-					forest_pool,
+					forest_inputs,
 				)
 				.await
 			{
@@ -564,7 +579,7 @@ impl MultiTargetLSTMModel {
 
 	/// Make predictions using all trained models (memory-optimized)
 	pub async fn predict(&self, sequences: &Array3<f64>) -> Result<Array2<f64>> {
-		log::info!(
+		log::debug!(
 			"Making multi-target predictions for {} sequences using {} models",
 			sequences.shape()[0],
 			self.models.len()
@@ -579,7 +594,7 @@ impl MultiTargetLSTMModel {
 		for (i, model) in self.models.iter().enumerate() {
 			let target_name = &self.target_names[i];
 			let has_xgboost = model.xgboost_model.is_some();
-			log::info!(
+			log::debug!(
 				"🎯 Processing model {}/{}: {} (XGBoost: {})",
 				i + 1,
 				self.num_targets,
@@ -631,7 +646,7 @@ impl MultiTargetLSTMModel {
 			}
 		}
 
-		log::info!(
+		log::debug!(
 			"✅ Multi-target predictions completed: {} predictions for {} targets",
 			batch_size,
 			self.num_targets
@@ -705,23 +720,24 @@ impl MultiTargetLSTMModel {
 			)));
 		}
 
-		if let Some(names) = &state.feature_names {
-			if names.len() != state.input_size {
-				return Err(VangaError::SerializationError(format!(
-					"Feature names count {} does not match input_size {}",
-					names.len(),
-					state.input_size
-				)));
-			}
-		} else {
-			log::warn!("⚠️ Model has no feature_names; using count-only feature validation");
+		let feature_names = state
+			.feature_names
+			.as_ref()
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing feature_names".to_string()))?;
+		if feature_names.len() != state.input_size {
+			return Err(VangaError::SerializationError(format!(
+				"Feature names count {} does not match input_size {}",
+				feature_names.len(),
+				state.input_size
+			)));
 		}
 
-		let context_input_indices = state
-			.feature_names
-			.as_deref()
-			.map(crate::features::context::context_column_indices)
-			.unwrap_or_default();
+		let context_input_indices = crate::features::context::context_column_indices(feature_names);
+		let tree_input_indices = crate::features::window_summary::tree_input_column_indices(feature_names);
+		let training_config = state
+			.training_config
+			.as_ref()
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing training_config".to_string()))?;
 
 		// Load individual models
 		let mut models = Vec::with_capacity(state.num_targets);
@@ -730,23 +746,18 @@ impl MultiTargetLSTMModel {
 			let model_base_path = format!("{}_{}", base_path.to_string_lossy(), i);
 			log::debug!("Loading model {} from base path: {}", i + 1, model_base_path);
 
-			// UNIFIED APPROACH: Use load_with_model_config to respect stored architecture
-			let mut model = if let Some(training_config) = &state.training_config {
-				log::debug!(
-					"🔧 Loading model {} with stored training_config.model architecture",
-					i + 1
-				);
-				LSTMModel::load_with_model_config(
-					&model_base_path,
-					&training_config.model,
-					state.input_size,
-					crate::config::model::NUM_CLASSES,
-					context_input_indices.clone(),
-				)?
-			} else {
-				log::warn!("⚠️ Loading legacy model {} without training config", i + 1);
-				LSTMModel::load(&model_base_path)?
-			};
+			log::debug!(
+				"🔧 Loading model {} with stored training_config.model architecture",
+				i + 1
+			);
+			let mut model = LSTMModel::load_with_model_config(
+				&model_base_path,
+				&training_config.model,
+				state.input_size,
+				crate::config::model::NUM_CLASSES,
+				context_input_indices.clone(),
+				tree_input_indices.clone(),
+			)?;
 
 			// CRITICAL FIX: Restore target context after loading
 			// The target_context is lost during serialization/deserialization
@@ -769,8 +780,9 @@ impl MultiTargetLSTMModel {
 			state.num_targets
 		);
 
-		// Handle backward compatibility - if no trained_horizons in metadata, use default
-		let trained_horizons = state.trained_horizons.unwrap_or_else(|| vec!["1h".to_string()]);
+		let trained_horizons = state
+			.trained_horizons
+			.ok_or_else(|| VangaError::SerializationError("Model metadata is missing trained_horizons".to_string()))?;
 
 		Ok(Self {
 			models,
@@ -795,8 +807,10 @@ impl MultiTargetLSTMModel {
 		}
 		// Context columns reach the output layer directly; this must run before the networks are built
 		let context_input_indices = crate::features::context::context_column_indices(&names);
+		let tree_input_indices = crate::features::window_summary::tree_input_column_indices(&names);
 		for model in &mut self.models {
 			model.set_context_input_indices(context_input_indices.clone())?;
+			model.set_tree_input_indices(tree_input_indices.clone())?;
 		}
 		self.feature_names = Some(names);
 		Ok(())
@@ -934,7 +948,7 @@ impl MultiTargetLSTMModel {
 		}
 
 		// Train XGBoost for each individual LSTM model with its own data
-		for (i, (model, (sequences, targets, val_sequences, val_targets))) in
+		for (i, (model, (sequences, targets, val_sequences, val_targets, forest_inputs))) in
 			self.models.iter_mut().zip(target_data.iter()).enumerate()
 		{
 			let target_name = &self.target_names[i];
@@ -962,8 +976,16 @@ impl MultiTargetLSTMModel {
 
 			// Use the existing XGBoost training method from LSTMModel with validation data
 			model
-				.train_xgboost_phase(sequences, targets, config, Some(val_sequences), Some(val_targets), None)
+				.train_xgboost_phase(
+					sequences,
+					targets,
+					config,
+					Some(val_sequences),
+					Some(val_targets),
+					forest_inputs.as_ref(),
+				)
 				.await?;
+			model.calibrate_after_training(Some(val_sequences), Some(val_targets))?;
 
 			log::info!(
 				"✅ XGBoost training completed for target {}/{}: {}",

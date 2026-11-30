@@ -22,6 +22,7 @@ fn row(true_bin: usize, pred_bin: usize, max_prob: f64, confidence: f64) -> Scor
 		ref_price: None,
 		stop_price: None,
 		stop_is_bullish: None,
+		stop_distance: None,
 		class_bands: None,
 		opposite_side_class_bands: None,
 	}
@@ -122,6 +123,28 @@ fn fractional_and_iso_splits_are_exact() {
 	for invalid in ["NaN", "-0.1", "1.0", "nonsense", "2027-01-01"] {
 		assert!(split_row(&times, invalid).is_err());
 	}
+}
+
+#[test]
+fn trade_take_quantile_interpolates_and_requires_enough_rows() {
+	let scores = [1.0, 0.0, 0.6, 0.2];
+	assert_abs_diff_eq!(trade_take_quantile(&scores, 0.25).unwrap(), 0.7, epsilon = 1e-14);
+	let error = trade_take_quantile(&scores[..3], 0.25).unwrap_err();
+	assert!(error.to_string().contains("at least 4 scored rows"));
+}
+
+#[test]
+fn evaluator_trade_block_includes_saved_take_cuts_only_when_present() {
+	let mut metrics = compute_metrics(vec![row(4, 4, 0.8, 0.7)], false).unwrap();
+	let without = serde_json::to_value(&metrics).unwrap();
+	assert!(without.get("take_cut_long").is_none());
+	assert!(without.get("take_cut_short").is_none());
+
+	metrics.take_cut_long = Some(0.61);
+	metrics.take_cut_short = Some(0.57);
+	let with = serde_json::to_value(metrics).unwrap();
+	assert_eq!(with["take_cut_long"], 0.61);
+	assert_eq!(with["take_cut_short"], 0.57);
 }
 
 #[test]
